@@ -59,7 +59,10 @@ jobs:
           - name: windows-x64
             os: windows-latest
           - name: linux-x64
-            os: ubuntu-latest
+            # Pinned: ubuntu-latest = 26.04 since 2026-10, whose rpm (>= 4.20)
+            # runs %install in BUILD/<name>-build; electron-installer-redhat's
+            # spec then fails on "cp -r usr/*". Unpin once the maker is fixed.
+            os: ubuntu-24.04
           - name: macos-arm64
             os: macos-14
           - name: macos-x64
