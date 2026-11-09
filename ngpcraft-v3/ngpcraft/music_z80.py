@@ -671,16 +671,84 @@ def _remove_unreferenced(text, candidates):
             return text
 
 
-def fast_music(text):
-    """(audio.c, report)."""
+_PSG_TRIPLE = """{lab}:
+    ld a, (hl)
+    ld (0x4001), a
+    ld (0x4000), a
+    inc hl
+    ld a, (hl)
+    ld (0x4001), a
+    ld (0x4000), a
+    inc hl
+    ld a, (hl)
+    ld (0x4001), a
+    ld (0x4000), a
+    inc hl
+    djnz {lab}
+"""
+_PSG_TRIPLE_NOISE = """{lab}:
+    ld a, (hl)
+    ld (0x4001), a
+    and 0xF0
+    cp 0xC0                    ; tone 2's period: left port only (the right one = the noise's own period)
+    jr z, {lab}_t2
+    ld a, (hl)
+    ld (0x4000), a
+    inc hl
+    ld a, (hl)
+    ld (0x4001), a
+    ld (0x4000), a
+    jr {lab}_b3
+{lab}_t2:
+    inc hl
+    ld a, (hl)
+    ld (0x4001), a
+{lab}_b3:
+    inc hl
+    ld a, (hl)
+    ld (0x4001), a
+    ld (0x4000), a
+    inc hl
+    djnz {lab}
+"""
+
+
+def _noise_period(asm, period):
+    """Opt-in (default off): the T6W28's OWN noise period. Its right port takes tone 2's period as the noise's
+    extra period (noise rate 3); writing every byte to both ports ties that period to voice 2 (an SN76489).
+    Here tone 2's period goes to the left port only, and the right one gets `period` (1..1023) once at start:
+    noise rate 3 becomes an independent noise clock, 3 072 000 / (32 x period) Hz (period 1 = 96 kHz, bright;
+    rates 0..2 stop at 6 kHz). Measured need: Metal Gear Solid GBC's cymbals (LFSR at 26..524 kHz)."""
+    if not 1 <= period <= 1023:
+        raise ValueError("noise period outside 1..1023")
+    for lab in ("relay_next", "cm_next"):
+        old = _PSG_TRIPLE.format(lab=lab)
+        if asm.count(old) != 1:
+            raise CompileError(f"music on the Z80: PSG writer {lab} changed")
+        asm = asm.replace(old, _PSG_TRIPLE_NOISE.format(lab=lab))
+    init = ("main:\n", f"    ld a, 0x{0xC0 | (period & 15):02X}            ; noise's own period (right port)\n"
+                       f"    ld (0x4000), a\n    ld a, 0x{(period >> 4) & 0x3F:02X}\n    ld (0x4000), a\nmain:\n")
+    if asm.count(init[0]) != 1:
+        raise CompileError("music on the Z80: main loop label changed")
+    return asm.replace(*init)
+
+
+def fast_music(text, noise_period=None):
+    """(audio.c, report). noise_period: see _noise_period (None = the player as always)."""
     ok, detail = eligible(text)
     named_before = _named_elsewhere(text) if ok else set()
     if not ok:
         return text, {"music_z80": False, "why": detail}
     inst_attn, thresh, features, tables = detail
     try:
-        code, symbols = assemble(source(inst_attn, thresh, features, tables.get("curves", ()), tables.get("ecurves", ()),
-                                        tables.get("macros", ())))
+        asm = source(inst_attn, thresh, features, tables.get("curves", ()), tables.get("ecurves", ()),
+                     tables.get("macros", ()))
+    except (ValueError, CompileError) as e:      # beyond what the player holds: the C driver
+        return text, {"music_z80": False, "why": f"Z80 program not built: {e}"}
+    if noise_period is not None:                 # (an error here is the caller's: raised, not a quiet fallback)
+        asm = _noise_period(asm, noise_period)
+    try:
+        code, symbols = assemble(asm)
     except (ValueError, CompileError) as e:      # beyond what the player holds: the C driver
         return text, {"music_z80": False, "why": f"Z80 program not built: {e}"}
     place = layout(thresh, features)
