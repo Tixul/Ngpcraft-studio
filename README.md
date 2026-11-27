@@ -44,6 +44,11 @@ game uses, then builds it with the Toshiba TLCS-900 toolchain.
 - **Toshiba TLCS-900 toolchain** (`cc900`, `asm900`, `tulink`, `tuconv`), not
   distributed: set its folder in *Preferences → NgpCraft* (asked at first
   start). Linux and macOS run it with Wine.
+- **C library**: none needed. ROMs are linked with NgpCraft's free library
+  (`ngpcraft-v3/ngpcraft/lib/`, replaces the kit's `system.lib` and
+  `c900ml.lib`; only the routines a game calls are pulled in). To use the
+  kit's own libraries instead, set the environment variable
+  `NGPCRAFT_LIB=official` (or `none`) before starting the editor.
 - **Python 3.10 or later** to run the compiler from source (standard library
   only). The Windows package embeds Python.
 - To work on the editor: **Node 21.7.1** (see `.nvmrc`) with Corepack

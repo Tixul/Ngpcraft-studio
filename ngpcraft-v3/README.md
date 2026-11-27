@@ -25,6 +25,14 @@ the symbols the editor's debugger reads); `build-rom` compiles and links
 them into `rom/game.ngc`. The toolchain folder can also be given by
 `NGPC_TOSHIBA_HOME`.
 
+`build-rom` links a library last, so the linker only takes the routines the game still needs:
+`--lib ngpcraft` (default) uses the free NgpCraft library shipped in `ngpcraft/lib/`, which
+replaces the original kit's `system.lib` and `c900ml.lib`; `--lib official` uses the kit's own
+`c900ml.lib` (and `system.lib` if present) from the toolchain folder or its `LIB` folder;
+`--lib none` links no library. The `NGPCRAFT_LIB` environment variable sets the default. The
+link audit accepts only the library modules actually pulled, listed in `build-report.json`
+(`library`). Details: `ngpcraft/lib/README.md`.
+
 Other commands used by the editor:
 
 | Command | Purpose |
@@ -58,6 +66,7 @@ shown in the editor under *Help → NGPC differences from GB Studio*).
 | `tests/` | unit tests and ROM tests |
 | `tools/` | labs and probes that build ROMs and compare them with GB Studio, frame by frame; `tools/locations.py` says where outside resources are |
 | `labs/`, `examples/` | small experiments and sample inputs |
+| `ngpcraft/lib/` | the free NgpCraft library (`ngpcraft.lib`, MIT) linked by `build-rom` |
 | `toolchains/toshiba/` | where a local toolchain may be placed (not distributed) |
 
 ## Tests

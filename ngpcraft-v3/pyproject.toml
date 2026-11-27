@@ -16,4 +16,4 @@ ngpcraft = "ngpcraft.__main__:main"
 include = ["ngpcraft*"]
 
 [tool.setuptools.package-data]
-ngpcraft = ["runtime/*.c", "runtime/*.json", "runtime/*.lcf", "runtime/*.txt", "gbstudio_model.json", "defaults/assets/ui/*.png", "parity/*.json", "GBSTUDIO_UGE_LICENSE.txt", "GBVM_LICENSE.txt", "SOUND_CREATOR_LICENSE.txt", "MUSIC_NOTICE.txt"]
+ngpcraft = ["lib/*.lib", "lib/README.md", "runtime/*.c", "runtime/*.json", "runtime/*.lcf", "runtime/*.txt", "gbstudio_model.json", "defaults/assets/ui/*.png", "parity/*.json", "GBSTUDIO_UGE_LICENSE.txt", "GBVM_LICENSE.txt", "SOUND_CREATOR_LICENSE.txt", "MUSIC_NOTICE.txt"]

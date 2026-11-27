@@ -56,6 +56,15 @@ class RomContractTests(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(CompileError):
                 audit_link_map(row, [], ["game.rel"])
 
+    def test_unknown_library_choice_is_refused(self):
+        from ngpcraft.toolchain import library_files, locate
+        with self.assertRaises(CompileError):
+            library_files(locate(), "proprietary")
+        kind, files = library_files(locate(), "none")
+        self.assertEqual((kind, files), ("none", []))
+        kind, files = library_files(locate(), None if "NGPCRAFT_LIB" in os.environ else "ngpcraft")
+        self.assertTrue(files and files[0].name == "ngpcraft.lib" or kind != "ngpcraft")
+
     def test_unrecognized_map_is_not_silently_accepted(self):
         with self.assertRaisesRegex(CompileError, "no recognized"):
             audit_link_map("new linker format", [], [])
@@ -85,6 +94,45 @@ class ToshibaRomTests(unittest.TestCase):
             self.assertGreaterEqual(stack["stack_available_bytes"], STACK_RESERVE_BYTES)
             self.assertNotIn("_ngc_palette", result["link_audit"]["public_symbols"])
             self.assertTrue(result["complete_rom"])
+
+    def test_library_choice_keeps_the_same_rom(self):
+        """The library is linked last: a game that needs none of its modules gets the same ROM
+        with the free NgpCraft library, the official ones (if the toolchain folder has them) or
+        none, and the report names the choice."""
+        from ngpcraft.toolchain import library_files, locate
+        roms = {}
+        choices = ["ngpcraft", "none"]
+        try:
+            library_files(locate(TOSHIBA), "official")
+            choices.append("official")
+        except CompileError:
+            pass
+        for choice in choices:
+            with tempfile.TemporaryDirectory() as tmp:
+                export(analyze(fixture()), tmp, "rom")
+                result = build_rom(tmp, TOSHIBA, choice)
+                self.assertEqual(result["library"]["choice"], choice)
+                self.assertEqual(result["library"]["modules"], [])
+                roms[choice] = (Path(tmp) / "rom" / "game.ngc").read_bytes()
+        self.assertEqual(len(set(roms.values())), 1, sorted(roms))
+
+    def test_audit_accepts_only_pulled_library_modules(self):
+        """A module pulled from the declared library (and the symbols it defines) passes the
+        audit and is reported; the same map without the library declared is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            export(analyze(fixture()), tmp, "rom")
+            result = build_rom(tmp, TOSHIBA, "none")
+            text = (Path(tmp) / "rom" / "game.map").read_text(encoding="utf-8", errors="replace")
+        head, table = text.split("Symbol table for", 1)
+        lines = table.split("\n", 1)
+        injected = (head + "\n    lib\\ngpcraft.lib (memcpy_asm)\n"
+                    "    rom        far_code   CODE        20F000        10 f_code  (lib\\ngpcraft.lib)\n"
+                    + "Symbol table for" + lines[0] + "\n      _memcpy        20F000 f_code\n" + lines[1])
+        audit = audit_link_map(injected, result["features"], result["objects"], (), ["ngpcraft.lib"])
+        self.assertEqual(audit["library_modules"], ["memcpy_asm"])
+        self.assertEqual(audit["library_symbols"], ["_memcpy"])
+        with self.assertRaises(CompileError):
+            audit_link_map(injected, result["features"], result["objects"])
 
     def test_changed_export_is_rejected_before_compile(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -77,6 +77,10 @@ def main():
     cmd = subs.add_parser("build-rom")
     cmd.add_argument("export_dir", type=Path)
     cmd.add_argument("--toolchain", type=Path)
+    cmd.add_argument("--lib", choices=("ngpcraft", "official", "none"),
+                     help="library linked last: ngpcraft (free NgpCraft library, default), "
+                          "official (c900ml.lib + system.lib from the toolchain folder) or none; "
+                          "default also settable with the NGPCRAFT_LIB environment variable")
     cmd = subs.add_parser("compile-objects")
     cmd.add_argument("export_dir", type=Path)
     cmd.add_argument("--toolchain", type=Path)
@@ -135,7 +139,7 @@ def main():
         elif args.command == "compile-objects":
             result = compile_objects(args.export_dir, args.toolchain)
         elif args.command == "build-rom":
-            result = build_rom(args.export_dir, args.toolchain)
+            result = build_rom(args.export_dir, args.toolchain, args.lib)
         elif args.project.is_dir():
             # A GB Studio project directory (ngpcraft-project/1).
             from .pipeline import export_project, plan_project

@@ -64,6 +64,41 @@ def locate(root=None):
             "wine": wine, "missing": missing, "ready": not missing}
 
 
+# Bibliothèque liée EN DERNIER (l'éditeur de liens n'en tire que les modules dont un symbole
+# manque encore) : `ngpcraft` = la bibliothèque libre NgpCraft (ngpcraft/lib, MIT, remplace
+# system.lib + c900ml.lib) ; `official` = celles du kit, prises dans la toolchain de
+# l'utilisateur (c900ml.lib requis, system.lib si présent) ; `none` = aucune. Choix : argument
+# `lib`, sinon variable NGPCRAFT_LIB, sinon `ngpcraft`.
+LIB_CHOICES = {"ngpcraft": "ngpcraft", "official": "official", "officielle": "official",
+               "none": "none", "aucune": "none"}
+NGPCRAFT_LIB = Path(__file__).resolve().parent / "lib" / "ngpcraft.lib"
+
+
+def library_files(info, choice=None):
+    """(choix normalisé, [fichiers .lib à lier, dans l'ordre])."""
+    raw = (choice or os.environ.get("NGPCRAFT_LIB") or "ngpcraft").strip().lower()
+    if raw not in LIB_CHOICES:
+        raise CompileError(f"library {raw!r}: expected ngpcraft, official or none")
+    kind = LIB_CHOICES[raw]
+    if kind == "none":
+        return kind, []
+    if kind == "ngpcraft":
+        if not NGPCRAFT_LIB.is_file():
+            raise CompileError(f"NgpCraft library missing: {NGPCRAFT_LIB}")
+        return kind, [NGPCRAFT_LIB]
+    root = Path(info["root"])
+    places = [p for p in (root, _entry(root, "LIB"), Path(info["home"]) if info["home"] else None)
+              if p is not None and p.is_dir()]
+
+    def find(name):
+        return next((f for f in (_entry(p, name) for p in places) if f is not None and f.is_file()), None)
+    c900 = find("c900ml.lib")
+    if c900 is None:
+        raise CompileError("official libraries: c900ml.lib not found in the toolchain folder (or its LIB)")
+    system = find("system.lib")
+    return kind, [c900] + ([system] if system is not None else [])
+
+
 def _toshiba_home(info, export_root):
     """THOME for this build: the toolchain folder, or for a flat toolchain (tools
     without a BIN folder) a folder of the export whose BIN links to the tools."""
@@ -248,7 +283,7 @@ def extra_publics(manifest):
     return sorted(set(names))
 
 
-def audit_link_map(text, features, objects, extra_publics=()):
+def audit_link_map(text, features, objects, extra_publics=(), libraries=()):
     """Fail closed on unexpected linked objects/sections/public symbols.
 
     Static functions are not listed by tulink: this is an additional boundary
@@ -262,8 +297,10 @@ def audit_link_map(text, features, objects, extra_publics=()):
                          "bytes": int(size, 16), "object": path.replace("\\", "/").rsplit("/", 1)[-1]})
     if not sections:
         raise CompileError("link map contains no recognized sections")
+    libraries = {Path(str(l)).name.lower() for l in libraries}
+    lib_sections = [s for s in sections if s["object"].lower() in libraries]
     for section in sections:
-        if section["object"] not in objects:
+        if section["object"] not in objects and section not in lib_sections:
             raise CompileError("unexpected object in link map: " + section["object"])
         if section["section"] not in ("f_area", "f_const", "f_code"):
             raise CompileError("bootstrap does not support section " + section["section"])
@@ -281,10 +318,22 @@ def audit_link_map(text, features, objects, extra_publics=()):
     # Scene functions called directly from another engine file (scene_link.direct_calls),
     # listed by the export itself: the set stays exact.
     expected = public_symbols(features) | {"_" + name for name in extra_publics}
+    # symboles DÉFINIS par un module tiré d'une bibliothèque (adresse dans une de ses sections) :
+    # leur présence a une raison (un symbole du jeu les appelle), ils ne sont pas « en trop »
+    lib_symbols = {n for n, s in symbols.items()
+                   if any(l["section"] == s["section"]
+                          and l["address"] <= s["address"] < l["address"] + l["bytes"]
+                          for l in lib_sections)}
+    expected |= lib_symbols
     if set(symbols) != expected:
         raise CompileError(f"unexpected/missing public symbols: extra={sorted(set(symbols)-expected)}, missing={sorted(expected-set(symbols))}")
     stack = check_stack_reserve(sections)
+    modules = []
+    for match in re.finditer(r"^\s*(\S+)\s+\(([^)]*)\)\s*$", text, re.M):
+        if Path(match[1].replace("\\", "/")).name.lower() in libraries:
+            modules += match[2].split()
     return {"sections": sections, "public_symbols": symbols,
+            "library_modules": modules, "library_symbols": sorted(lib_symbols),
             "static_ram_bytes": sum(s["bytes"] for s in sections if s["region"] == "ram"),
             "linked_rom_bytes": sum(s["bytes"] for s in sections if s["region"] == "rom"),
             "stack": stack,
@@ -309,7 +358,7 @@ def save_image_limit(size):
     return chip, chip - 0x8000
 
 
-def build_rom(export_dir, toolchain_root=None):
+def build_rom(export_dir, toolchain_root=None, lib=None):
     root = Path(export_dir).resolve()
     manifest = json.loads((root / "export.json").read_text(encoding="utf-8"))
     if manifest.get("target") != "ngpc-rom":
@@ -336,10 +385,12 @@ def build_rom(export_dir, toolchain_root=None):
             raise CompileError(f"{tool} failed: {logs[-1]['output']}")
 
     objects = [_win_path(root / "objects" / obj) for obj in compiled["objects"]]
-    run("tulink", ["-la", "-o", "game.abs", _win_path(root / "ngpc.lcf"), *objects])
+    lib_kind, libs = library_files(info, lib)
+    run("tulink", ["-la", "-o", "game.abs", _win_path(root / "ngpc.lcf"), *objects,
+                   *(_win_path(l) for l in libs)])
     link_audit = audit_link_map((dest / "game.map").read_text(encoding="utf-8", errors="replace"),
                                manifest["features"], compiled["objects"],
-                               extra_publics(manifest))
+                               extra_publics(manifest), libs)
     run("tuconv", ["-Fs24", "game.abs"])
     run("s242ngp", ["game.s24"])
     raw = dest / "game.ngp"
@@ -365,7 +416,9 @@ def build_rom(export_dir, toolchain_root=None):
     result = {"stage": "linked-rom", "complete_rom": True, "rom": "rom/game.ngc",
               "header": header, "objects": compiled["objects"],
               "compiler_sha256": compiled["compiler_sha256"], "tool_output": logs,
-              "features": manifest["features"], "link_audit": link_audit, "console_validated": False}
+              "features": manifest["features"], "link_audit": link_audit, "console_validated": False,
+              "library": {"choice": lib_kind, "files": [Path(l).name for l in libs],
+                          "modules": link_audit["library_modules"]}}
     if save is not None:
         result["save"] = save
     if "debug" in manifest["features"]:
