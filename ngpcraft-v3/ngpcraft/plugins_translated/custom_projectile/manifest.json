@@ -1,0 +1,305 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "custom_projectile",
+ "name": "CustomProjectile",
+ "upstream": {
+  "repository": "CustomProjectile event/engine plugin (archive \"4.1.2 and above\", no author named)",
+  "commit": "1.3.1",
+  "path": "CustomProjectile 1.3.1, 2024-10-29 (changelog.txt)",
+  "license": "not stated in the archive: no file copied, behaviour re-implemented",
+  "copyright": "unknown author (event ids FO_EVENT_*)",
+  "engine_of_origin": "GB Studio 4.1.3 (engine 4.2.0-e1)"
+ },
+ "engine_files": {
+  "engine/engine.json": "0052c2e5f2d2262d63f2fc10313da7b9a49188a2c2926b1f871b6ec811e49d28",
+  "engine/include/gbs_types.h": "746769de1b2353aebcad4a0ad2a0b43da43de1356f8894401db6d9138c63b6d3",
+  "engine/include/projectiles.h": "1a690482d2fdab19690ed7763100d13911b5ca5a37380edd1dd639539c84695c",
+  "engine/src/core/projectiles.c": "13cc19a3edea35a391df5df402e70df6fec04aa595301246e6c9c256a4dc9491"
+ },
+ "fields": [
+  {
+   "key": "projectile_type",
+   "label": "Custom Projectile Type",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Default"
+    ],
+    [
+     1,
+     "Arc"
+    ],
+    [
+     2,
+     "Boomerang"
+    ],
+    [
+     3,
+     "Sine Wave"
+    ],
+    [
+     4,
+     "Orbit"
+    ],
+    [
+     5,
+     "Hookshot"
+    ],
+    [
+     6,
+     "Anchor"
+    ],
+    [
+     7,
+     "Custom"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_pause",
+   "label": "Pause All Projectiles",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Off"
+    ],
+    [
+     1,
+     "Pause All Projectiles"
+    ],
+    [
+     2,
+     "Pause on Locked Script"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_hide",
+   "label": "Hide All Projectiles",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Show"
+    ],
+    [
+     1,
+     "Hide"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_no_lifetime",
+   "label": "Inifinite Lifetime",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Default"
+    ],
+    [
+     1,
+     "Infinite Lifetime"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_no_bounds",
+   "label": "No Bounds",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Default"
+    ],
+    [
+     1,
+     "No Bounds"
+    ]
+   ],
+   "group": "Custom Projectiles",
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_collision",
+   "label": "Collision Behaviour",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "No effect"
+    ],
+    [
+     1,
+     "Remove Projectile"
+    ],
+    [
+     2,
+     "Bounce"
+    ],
+    [
+     3,
+     "Bounce (only floor)"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_bounce",
+   "label": "Bounce",
+   "group": "Custom Projectiles",
+   "type": "slider",
+   "min": 0,
+   "max": 128,
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_gravity",
+   "label": "Gravity",
+   "group": "Custom Projectiles",
+   "type": "slider",
+   "min": -15,
+   "max": 15,
+   "cType": "BYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_actor",
+   "label": "Actor ID",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_distance",
+   "label": "Distance of Boomerang",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "BYTE",
+   "defaultValue": 6
+  },
+  {
+   "key": "projectile_distance2",
+   "label": "Second distance paramter",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "BYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_amplitude",
+   "label": "Amplitude of Sine Wave",
+   "type": "number",
+   "group": "Custom Projectiles",
+   "cType": "UINT8",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_frequency",
+   "label": "Amplitude of Sine Wave",
+   "type": "number",
+   "group": "Custom Projectiles",
+   "cType": "UINT8",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_phase",
+   "label": "Amplitude of Sine Wave",
+   "type": "number",
+   "group": "Custom Projectiles",
+   "cType": "UINT8",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_hookshot_state",
+   "label": "Hookshot State",
+   "group": "Custom Projectiles",
+   "type": "select",
+   "options": [
+    [
+     0,
+     "Firing"
+    ],
+    [
+     1,
+     "Returning"
+    ],
+    [
+     2,
+     "Pull Player"
+    ],
+    [
+     3,
+     "Pull Actor"
+    ],
+    [
+     5,
+     "Remove"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_delta_x",
+   "label": "Projectile's Delta X",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 1
+  },
+  {
+   "key": "projectile_delta_y",
+   "label": "Projectile's Delta Y",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 1
+  },
+  {
+   "key": "projectile_flags",
+   "label": "Projectile Flags",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0
+  },
+  {
+   "key": "projectile_launch_orbit",
+   "label": "Launch Orbit",
+   "group": "Custom Projectiles",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0
+  }
+ ],
+ "script_variables": [],
+ "requires": [],
+ "replaces": {
+  "core/projectiles.c": "projectile_runtime.json"
+ },
+ "natives": [
+  "set_removal_script"
+ ],
+ "refused_natives": [],
+ "change": "core/projectiles.c replaced as a whole: projectile types arc, boomerang, sine, orbit, hookshot, anchor, custom (projectile_type), bounce on the collision map, gravity, pause (always / while a script locks the VM), hide, infinite lifetime, variables or a script at removal (VM_CALL_NATIVE set_removal_script), ignore player; projectile_t (gbs_types.h) gains the per projectile copies of those fields; projectiles.h: MAX_PROJECTILES 6, the engine field globals. Translated in ngpcraft/projectile_custom.py (4.1.3 units, 1/16 px)."
+}

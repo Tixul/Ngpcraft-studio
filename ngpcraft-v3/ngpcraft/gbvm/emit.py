@@ -1411,7 +1411,8 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
                 input_contexts=None, ui=None, heap_words=None, stack_words=None, tick_frames=1, platform_callbacks=(), callback_attach=False, callback_detach=False, callback_contexts=None,
                 adventure_callbacks=(), adventure_attach=False, adventure_detach=False, constant_pairs=0, timer_contexts=None, projectile_actors=None, save=None, thread_contexts=None,
                 projectile_slots=False,
-                palette_maps=None, text_sound=(False, False), color_variants=None, system_natives=(), speedups=False):
+                palette_maps=None, text_sound=(False, False), color_variants=None, system_natives=(), speedups=False,
+                custom_projectiles=None):
     """save: None, or (saves, loads) when the scripts save or load data
     (docs/M5_SAVE.md): EXCEPTION_SAVE / EXCEPTION_LOAD on the flash journal.
     scene_palettes: the scene engine is linked: it has loaded the palettes before
@@ -1422,7 +1423,8 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
     write their colours into ngc_palette_shadow, shown by ngc_palette_show.
     ui: (support, api) C of emit_ui.ui_support when the scripts print text.
     speedups: project key engine_speedups (docs/ETUDE_CADENCE.md §6.4): VM_INVOKE of
-    wait_frames runs ngc_invoke_wait_frames; off, the source is unchanged."""
+    wait_frames runs ngc_invoke_wait_frames; off, the source is unchanged.
+    custom_projectiles: the translated CustomProjectile's VM part (projectile_custom.vm_support)."""
     functions = dict(runtime["functions"])
     from ..world import pos_t, wide
     if wide():
@@ -1762,6 +1764,11 @@ void ngc_actors_scroll(short cx, short cy);
                 c.append("    if (ptr == 7u) ngc_bg_variant(THIS);")
             for name in system_natives:
                 c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
+            if custom_projectiles and custom_projectiles["removal"]:
+                # CustomProjectile's native (projectile_custom.vm_source), defined further down.
+                at = c.index("static void vm_call_native(SCRIPT_CTX *THIS, UBYTE bank, UWORD ptr)")
+                c.insert(at, "static void set_removal_script(SCRIPT_CTX *THIS);")
+                c.append(f"    if (ptr == {CALL_NATIVES['set_removal_script']}u) set_removal_script(THIS);")
             c.append("}")
         elif fn == "vm_rpn":
             rpn_c = rpn_source(functions, rpn, constant_pairs)
@@ -1882,6 +1889,9 @@ void ngc_actors_scroll(short cx, short cy);
     if projectile_actors is not None:
         c.append(functions["script_detach_hthread"])
         c.append(hit_support(projectile_actors))
+    if custom_projectiles:
+        from ..projectile_custom import vm_source
+        c += vm_source(custom_projectiles)
     if hit_contexts is not None:
         c += [f"void ngc_vm_hit({entry_params()}, unsigned short argument)", "{", "    SCRIPT_CTX *ctx;",
               f"    ctx = script_execute({entry_start()}, 0, 0u);",
@@ -1894,6 +1904,8 @@ void ngc_actors_scroll(short cx, short cy);
             raise CompileError("several scenes without any VM_RAISE (internal: no scene change compiled)")
         return c_scenes(c, fade_style, model["constants"]["EXCEPTION_CHANGE_SCENE"], inputs, fade, timers,
                         music_routines=routines, link=link, gb_clock=gb_clock,
+                        boot=["    ngc_cp_boot();  /* script_engine_init: CustomProjectile's fields */"]
+                        if custom_projectiles else (),
                         save=save and (model["constants"]["EXCEPTION_SAVE"], model["constants"]["EXCEPTION_LOAD"],
                                        save[1])), handlers
     if save:
@@ -1922,6 +1934,8 @@ void ngc_actors_scroll(short cx, short cy);
         # core.c runs fade_init, then the bootstrap script (compileBootstrap.ts
         # script_engine_init) sets the engine fields: fade_style is one.
         c += ["    fade_init();", f"    fade_style = {fade_style}u;  /* engine field fade_style */"]
+    if custom_projectiles:
+        c += ["    ngc_cp_boot();  /* script_engine_init: CustomProjectile's fields */"]
     if update_contexts is None:
         c += ["    (void)script_execute(bank, (UBYTE *)(banks[bank] + addr), 0, 0u);"]
     c += ["}"]
@@ -1929,7 +1943,7 @@ void ngc_actors_scroll(short cx, short cy);
 
 
 def c_scenes(c, fade_style, change_scene, inputs=False, fade=True, timers=False, save=None, music_routines=False,
-             link=False, gb_clock=False):
+             link=False, gb_clock=False, boot=()):
     """GBVM core.c pieces the scene manager (game.c) calls, several scenes.
     save: None, or (EXCEPTION_SAVE, EXCEPTION_LOAD, loads used)."""
     if save and save[2] and not fade:
@@ -1952,7 +1966,8 @@ def c_scenes(c, fade_style, change_scene, inputs=False, fade=True, timers=False,
           *(["    music_init_events(0u);"] if music_routines else []),
           *(["    ngc_link_init();                 /* core.c: SIO_init */"] if link else []),
           *(["    ngc_gbrtc_init();                /* GBVM clock: running, no offset */"] if gb_clock else []),
-          *(["    fade_init();", f"    fade_style = {fade_style}u;  /* engine field fade_style */"] if fade else []), "}",
+          *(["    fade_init();", f"    fade_style = {fade_style}u;  /* engine field fade_style */"] if fade else []),
+          *boot, "}",
           "/* load_scene: the scene's init thread. */" if banked() else
           "/* load_scene: the scene's init thread (bank 0). */",
           f"void ngc_vm_run({entry_params()})", "{",
@@ -2060,6 +2075,17 @@ def with_called_scripts(texts, shared):
             out.append(text)
             pending.append(text)
     return out
+
+
+def custom_vm(project, text, used, memory, variable_ids):
+    from ..projectile_custom import vm_support
+    return vm_support(project, text, used, memory, variable_ids or {})
+
+
+def custom_projectiles(project):
+    """The translated CustomProjectile engine plugin replaces projectiles.c (projectile_custom.py)."""
+    from ..translated import runtime
+    return runtime(project, "core/projectiles.c") is not None
 
 
 def translated_features(project, features):
@@ -2455,6 +2481,8 @@ def generate_project(project, inits, variables_lookup):
                     hit, resources[init.scene_id], index, variables_lookup, aliases, entities, shared)
     order = js_object_keys(aliases)
     variables = {aliases[k]["symbol"]: i for i, k in enumerate(order)}
+    # Variable id -> heap index (CustomProjectile's fields hold a variable's number).
+    variable_ids = {k: i for i, k in enumerate(order)}
     model = load_model()
     graph = scene_graph(project, inits, updates + interactions + triggers + hits)
     if any(e["from"] in graph["reachable"] for e in graph["transitions"]):
@@ -2462,7 +2490,7 @@ def generate_project(project, inits, variables_lookup):
                                (updates, compiled_updates, lambda u: u.actor["id"]),
                                (interactions, compiled_interactions, lambda u: u.actor["id"]),
                                (triggers, compiled_triggers, lambda t: t.trigger["id"]),
-                               (hits, compiled_hits, lambda h: h.entity["id"]), compiled)
+                               (hits, compiled_hits, lambda h: h.entity["id"]), compiled, variable_ids)
     symbol, text = compiled[start_id]
     active_updates = [u for u in updates if u.scene_id == start_id]
     active_interactions = [u for u in interactions if u.scene_id == start_id]
@@ -2577,6 +2605,7 @@ def generate_project(project, inits, variables_lookup):
                      projectile_groups=projectiles[1] if projectiles else None,
                      projectile_scripts=projectiles[2] if projectiles and projectiles[2] else None,
                      projectile_modal=bool(projectiles) and prints,
+                     projectile_custom=custom_projectiles(project),
                      stop_update="VM_ACTOR_TERMINATE_UPDATE" in macros,
                      start_update="VM_ACTOR_BEGIN_UPDATE" in macros,
                      set_bounds="VM_ACTOR_SET_BOUNDS" in macros,
@@ -2639,7 +2668,8 @@ def generate_project(project, inits, variables_lookup):
                                    palette_maps=[[tuple(e) for e in engine_report.get("palette_entries", ())] +
                                                  [tuple(e) for e in (start_ui.palette_entries if prints else ())]],
                                    color_variants=[engine_report.get("color_variants")] if variants_used else None,
-                                   system_natives=ngpc_system.natives_used(text))
+                                   system_natives=ngpc_system.natives_used(text),
+                                   custom_projectiles=custom_vm(project, text, bool(projectiles), memory, variable_ids))
     if blocker and timers:
         raise CompileError(f"timer scripts need the scene engine, which this start scene cannot use: {blocker}")
     if not blocker:
@@ -2909,7 +2939,8 @@ def stack_source():
 
 
 @banks_scope
-def generate_scenes(project, inits, graph, resources, variables, model, shared, upd, inter, trig, hit, compiled):
+def generate_scenes(project, inits, graph, resources, variables, model, shared, upd, inter, trig, hit, compiled,
+                    variable_ids=None):
     tick_frames = 2 if frame_rate(project) == 30 else 1
     """Every scene reachable from the start scene through EVENT_SWITCH_SCENE
     (scene_graph.py): one bank 0 with all their scripts, each scene's engine
@@ -3059,6 +3090,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                                      projectile_groups=projectiles[1] if projectiles else None,
                                      projectile_scripts=projectiles[2] if projectiles and projectiles[2] else None,
                                      projectile_modal=text and "VM_PROJECTILE_LAUNCH" in macros,
+                                     projectile_custom=custom_projectiles(project),
                                      stop_update="VM_ACTOR_TERMINATE_UPDATE" in scene_macros,
                                      start_update="VM_ACTOR_BEGIN_UPDATE" in scene_macros,
                                      set_bounds="VM_ACTOR_SET_BOUNDS" in scene_macros,
@@ -3148,7 +3180,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                                    projectile_slots=projectile_slots,
                                    palette_maps=palette_maps,
                                    color_variants=variant_maps if variants_used else None,
-                                   system_natives=system_natives)
+                                   system_natives=system_natives,
+                                   custom_projectiles=custom_vm(project, "\n".join(texts), projectile_used, memory, variable_ids))
     engine_c, link = link_scenes(engines, publish={"src/scene_actors.c": {} if set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}
                                                 else {"cam_settings": "ngc_camera_settings"}},
                                  extra={"src/scene_actors.c": keep_source(used["hits"])

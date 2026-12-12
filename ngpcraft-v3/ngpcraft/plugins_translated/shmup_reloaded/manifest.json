@@ -1,0 +1,27 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "shmup_reloaded",
+ "name": "Shmup Reloaded",
+ "upstream": {
+  "repository": "Shin's gbs-plugins (https://gbstudiolab.neocities.org/)",
+  "commit": "v1.2",
+  "path": "Shmup Reloaded (4.1.2) v1.2, 2024-09-28",
+  "license": "WTFPL",
+  "copyright": "Shin (attribution appreciated: https://gbstudiolab.neocities.org/)",
+  "engine_of_origin": "GB Studio 4.1.2 (engine 4.2.0-e1)"
+ },
+ "engine_files": {
+  "engine/engine.json": "5c588e7c6aaa5d1fd1174ef546e91d739414fcce36701f72dfb530abe8b76a4a",
+  "engine/src/core/trigger.c": "c248580d640cccb0859e23071be3ae67c2fa07700c0c6dad4c86431eef5e7d95",
+  "engine/src/states/shmup.c": "4613cdad416f38249d4d67aace170e2f47432f4661528440b77c1b04ea61e6b3"
+ },
+ "fields": [],
+ "script_variables": [],
+ "requires": [],
+ "replaces": {
+  "states/shmup.c": "shmup_runtime.json"
+ },
+ "natives": [],
+ "refused_natives": [],
+ "change": "states/shmup.c replaced as a whole (8-way movement, scroll by shooter_pos, 16x16 tile box, triggers at the screen edge, no A interaction); core/trigger.c: trigger_activate_at: hit_trigger = trigger_at_tile(tx, ty) first; returns FALSE when hit_trigger == last_trigger (not when the tile is unchanged); last_trigger = hit_trigger only when a trigger is hit; last_trigger_tx/ty no longer written. In GB Studio 4.1.2 only the plugin's shmup.c calls trigger_activate_at: translated in the shmup unit (scene_genres.py sr_trigger_activate_at, trigger_at_tile's (tx + 1) >= x test kept)"
+}

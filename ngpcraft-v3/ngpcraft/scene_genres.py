@@ -129,6 +129,13 @@ def runtime(state):
     return json.loads(RUNTIME[state].read_text(encoding="utf-8"))
 
 
+def project_runtime(project, state):
+    """The state file this project links: a translated engine plugin replacing
+    states/<state>.c (translated.py: Shmup Reloaded for shmup.c), else GB Studio's own."""
+    from .translated import runtime as translated_runtime
+    return translated_runtime(project, f"states/{state}.c") or runtime(state)
+
+
 def _sine():
     data = json.loads((Path(__file__).with_name("runtime") / "projectile_motion.json").read_text(encoding="utf-8"))
     if len(data["sine_wave"]) != 256:
@@ -235,6 +242,33 @@ def _shmup_hooks(defines, triggers, hits):
                   f"#define NGC_PLAYER_HIT(g) ngc_vm_hit({const_args(hits['player'])}, (unsigned short)(g))"]
     else:
         lines += ["#define NGC_PLAYER_HAS_HIT_SCRIPT 0", "#define NGC_PLAYER_HIT(g) ((void)(g))"]
+    return lines
+
+
+def _reloaded_hooks(triggers):
+    """Shmup Reloaded (plugins_translated/shmup_reloaded): the plugin's trigger.c
+    trigger_activate_at on GB Studio 4.1.2 trigger_at_tile. A trigger runs again
+    only after ANOTHER one was hit (last_trigger kept when no trigger is met);
+    trigger_at_tile: first trigger of the list with (tx + 1) >= x, tx <= x + w - 1,
+    ty in y..y + h - 1; trigger_interact: enter script, argument 1."""
+    if not triggers:
+        return ["#define SR_TRIGGER_ACTIVATE_AT(tx, ty, force) ((void)0)"]
+    lines = ["/* Shmup Reloaded trigger.c (plugin) on 4.1.2 trigger_at_tile. */",
+             "static unsigned char sr_last_trigger;",
+             f"void ngc_vm_trigger({entry_params()}, unsigned short argument);",
+             "static UBYTE sr_trigger_activate_at(UBYTE tx, UBYTE ty)", "{", "    unsigned char hit = 255u;"]
+    for i, (tr, addr) in enumerate(triggers):
+        x, y, w, h = (tr[k] for k in ("x", "y", "width", "height"))
+        test = ([f"tx + 1u >= {x}u"] if x > 1 else []) + [f"tx <= {(x + w - 1) & 0xFF}u"] + \
+               ([f"ty >= {y}u"] if y else []) + [f"ty <= {(y + h - 1) & 0xFF}u"]
+        lines.append(f"    {'if' if i == 0 else 'else if'} ({' && '.join(test)}) hit = {i}u;")
+    lines += ["    if (hit == sr_last_trigger) return FALSE;", "    if (hit == 255u) return FALSE;",
+              "    sr_last_trigger = hit;", "    switch (hit) {"]
+    for i, (tr, addr) in enumerate(triggers):
+        if tr["script"]:
+            lines.append(f"    case {i}u: ngc_vm_trigger({const_args(addr)}, 1u); break;")
+    lines += ["    default: break;", "    }", "    return TRUE;", "}",
+              "#define SR_TRIGGER_ACTIVATE_AT(tx, ty, force) ((void)sr_trigger_activate_at(SR_U8(tx), SR_U8(ty)))"]
     return lines
 
 
@@ -381,6 +415,11 @@ def genre_source(project, scene, width_tiles, height_tiles, interactions=None, t
     ngc_<state>_boot (shmup: engine fields), ngc_<state>_init, ngc_<state>_update.
     In a wide world (world.py) the same C at the 32-bit position width."""
     from .world import wide
+    state = state_name(scene)
+    data = project_runtime(project, state)
+    if "prelude" in data and wide():
+        raise CompileError(f"scene {scene['name']}: the {data['plugin']} plugin over 255 tiles is not "
+                           "delivered yet (docs/PLAN_GRANDES_CARTES.md G6)")
     lines = _genre_source(project, scene, width_tiles, height_tiles, interactions, triggers, hits, view_h, callbacks)
     return _widen_genre(lines, state_name(scene), f"scene {scene['name']}") if wide() else lines
 
@@ -390,7 +429,8 @@ def _genre_source(project, scene, width_tiles, height_tiles, interactions=None, 
     from .scene_collisions import collision_groups, collision_source
     from .scene_platform import OVERLAP, PRELUDE as PLATFORM_PRELUDE
     state = state_name(scene)
-    data = runtime(state)
+    data = project_runtime(project, state)
+    translated = "prelude" in data           # a translated engine plugin's state file
     if data["unadapted"]:
         raise CompileError(f"{state} runtime has unadapted GBVM names {data['unadapted']}")
     defines = state_defines(project, data)
@@ -401,6 +441,8 @@ def _genre_source(project, scene, width_tiles, height_tiles, interactions=None, 
               "/* ECARTS 1: GB Studio's vertical offsets are set for a 144 px view. */",
               f"#define NGC_SHMUP_VIEW_DELTA {(view_h >> 1) - 72}",
               f"#define NGC_COLL_W {width_tiles}u", f"#define NGC_COLL_H {height_tiles}u"]
+    if translated:
+        lines += data["prelude"].split("\n")
     if hits:                  # collision_source: act_collision_group, player_overlap, iframes
         lines += collision_source(hits)
         lines.append("#define NGC_PLAYER_COLLISION(i) (collision_pending = (unsigned char)(i))")
@@ -410,7 +452,13 @@ def _genre_source(project, scene, width_tiles, height_tiles, interactions=None, 
         lines += OVERLAP + ["#define NGC_PLAYER_COLLISION(i) ((void)(i))",
                             "/* No actor of the scene has a collision group: player_iframes stays 0. */",
                             "static unsigned char collision_iframes;"]
-    if state == "shmup":
+    if state == "shmup" and translated:
+        lines += _reloaded_hooks(triggers)
+        lines += ["/* collision.h tile_at (GB Studio 4.1.2): COLLISION_ALL outside the scene. */",
+                  "static UBYTE tile_at(UBYTE tx, UBYTE ty)", "{",
+                  "    if (tx >= NGC_COLL_W || ty >= NGC_COLL_H) return COLLISION_ALL;",
+                  "    return coll_map[(unsigned short)ty * NGC_COLL_W + tx];", "}"]
+    elif state == "shmup":
         lines += _shmup_hooks(defines, triggers, hits)
     elif state == "adventure":
         lines += _adventure_hooks(project, scene, triggers, interactions)
@@ -441,13 +489,16 @@ def _genre_source(project, scene, width_tiles, height_tiles, interactions=None, 
     lines += ["static void genre_clear(unsigned char *p, UWORD n) { while (n--) *p++ = 0u; }" if state == "shmup" else "",
               *(["/* crt0 BSS clear, then script_engine_init: engine field values, once at boot. */",
                  "void ngc_shmup_boot(void)", "{",
-                 *[f"    genre_clear((unsigned char *)&{name}, sizeof({name}));" for name in data["public_variables"]],
+                 *[f"    genre_clear((unsigned char *)&{name}, sizeof({name}));"
+                   for name in data.get("boot_clear", data["public_variables"])],
                  *[f"    {key} = ({ctype}){value};" for ctype, key, value in values], "}"]
                 if state == "shmup" else []),
               "/* state_init at scene load; trigger and collision state of the scene. */",
               f"void ngc_{state}_init(void)", "{",
-              *(["    trigger_last = 255u;"] if shmup_triggers else []),
+              *([("    sr_last_trigger = 255u;" if translated else "    trigger_last = 255u;")] if shmup_triggers else []),
               *(["    collision_iframes = 0u; collision_pending = 255u;"] if hits else ["    collision_iframes = 0u;"]),
-              f"    {state}_init();", "}",
-              f"void ngc_{state}_update(void) {{ {state}_update(); }}", ""]
+              *(["    sr_view_reset();", "    sr_sync_in();", f"    {state}_init();", "    sr_sync_out();"] if translated
+                else [f"    {state}_init();"]), "}",
+              (f"void ngc_{state}_update(void) {{ sr_sync_in(); {state}_update(); sr_sync_out(); }}" if translated
+               else f"void ngc_{state}_update(void) {{ {state}_update(); }}"), ""]
     return lines

@@ -21,9 +21,14 @@ NGPC_PROJECTILE_CAPACITY = 64
 
 
 def projectile_capacity(project):
-    """ngpcraft.json ngpc.projectile_capacity: GB Studio's 5 when absent."""
+    """ngpcraft.json ngpc.projectile_capacity: GB Studio's 5 when absent (6, the
+    plugin's MAX_PROJECTILES, with the translated CustomProjectile)."""
     ext = project.ngpc["ngpc"]
-    return ext["projectile_capacity"] if "projectile_capacity" in ext else GBS_PROJECTILE_CAPACITY
+    if "projectile_capacity" in ext:
+        return ext["projectile_capacity"]
+    from .translated import runtime
+    custom = runtime(project, "core/projectiles.c")
+    return custom["capacity"] if custom else GBS_PROJECTILE_CAPACITY
 
 
 @dataclass(frozen=True)

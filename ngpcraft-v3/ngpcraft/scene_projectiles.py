@@ -17,8 +17,11 @@ def _once(text, old, new, where):
 
 
 def attach_projectiles(source, compiled, *, capacity, bounds, groups, view_h,
-                       scripts=None, modal=False, resume=False, where="scene projectiles"):
+                       scripts=None, modal=False, resume=False, custom=None, where="scene projectiles"):
     """scripts: actor index -> (bank byte, address word); zero address is valid.
+    custom: the translated CustomProjectile plugin's pool (projectile_custom.py) in
+    place of GB Studio's: {"coll_w", "coll_h", "collisions"} of the scene (tiles,
+    its collision bytes; the actor object's coll_map is reused when it has one).
 
     Caller must terminate the previous scene's contexts before actors_load.
     Existing actor bounds (including mutable sprite-switch bounds) are reused.
@@ -46,10 +49,24 @@ def attach_projectiles(source, compiled, *, capacity, bounds, groups, view_h,
                 type(binding[0]) is not int or not 0 <= binding[0] <= 255 or
                 type(binding[1]) is not int or not 0 <= binding[1] <= 65535):
             raise CompileError(f"{where}: invalid hit binding for actor {i!r}")
-    pool = projectile_source(compiled.definitions, compiled.frames, capacity=capacity,
-        width_tiles=20, height_tiles=view_h >> 3, definition_ids=compiled.definition_indices, where=where,
-        collision_spread=compiled.collision_spread)
-    bridge = projectile_collision_source(groups, where)
+    if custom is None:
+        pool = projectile_source(compiled.definitions, compiled.frames, capacity=capacity,
+            width_tiles=20, height_tiles=view_h >> 3, definition_ids=compiled.definition_indices, where=where,
+            collision_spread=compiled.collision_spread)
+        bridge = projectile_collision_source(groups, where)
+    else:
+        from .projectile_custom import custom_projectile_source
+        from .projectile_runtime import SLOT_BASE
+        pool = custom_projectile_source(compiled.definitions, compiled.frames, capacity=capacity, view_h=view_h,
+            coll_w=custom["coll_w"], coll_h=custom["coll_h"],
+            coll_map=("coll_map" if re.search(r"^static const unsigned char coll_map\[", source, re.M)
+                      else list(custom["collisions"]) if any(custom["collisions"]) else None),
+            actor_count=len(groups), definition_ids=compiled.definition_indices,
+            slots=any(n >= SLOT_BASE for n in compiled.definition_indices), where=where)
+        # The pool reads the groups: the table comes first.
+        table = []
+        c_array(table, "proj_actor_groups", groups, "unsigned char")
+        pool, bridge = table + pool, []
     # Only the VM launch adapter crosses the scene object's boundary.
     tail = "\n".join(pool + bridge)
     if "static const signed char state_sine[256]" in source:
@@ -70,7 +87,9 @@ def attach_projectiles(source, compiled, *, capacity, bounds, groups, view_h,
         tail, flags=re.M)
     tail = tail.replace("unsigned char proj_head;", "static unsigned char proj_head;", 1)
     declarations = ["static void ngc_projectiles_init(void);",
-        "static void ngc_projectiles_update(unsigned short time, short scroll_x, short scroll_y);",
+        ("static void ngc_projectiles_update(unsigned short time, short scroll_x, short scroll_y, unsigned char locked);"
+         if custom is not None else
+         "static void ngc_projectiles_update(unsigned short time, short scroll_x, short scroll_y);"),
         "static void ngc_projectiles_render(short scroll_x, short scroll_y);",
         "void ngc_actors_update(unsigned char locked);"]
     if not re.search(r"^static (?:const )?short act_bounds\[", source, re.M):
@@ -105,7 +124,8 @@ def attach_projectiles(source, compiled, *, capacity, bounds, groups, view_h,
     tail += ("    ngc_vm_projectile_hit(actor, proj_hit_present[actor], proj_hit_bank[actor], proj_hit_addr[actor], (unsigned short)group);\n"
              if scripts else "    (void)actor; (void)group;\n")
     tail += "}\n\nvoid ngc_actors_update(unsigned char locked)\n{\n"
-    tail += "    ngc_actors_update_base(locked);\n    ngc_projectiles_update(ngc_game_time, (short)draw_x, (short)draw_y);\n}\n"
+    tail += ("    ngc_actors_update_base(locked);\n    ngc_projectiles_update(ngc_game_time, (short)draw_x, (short)draw_y"
+             + (", locked);\n}\n" if custom is not None else ");\n}\n"))
     if modal:
         # ui.c ui_run_modal / ui_run_menu: actors_update, actors_render,
         # projectiles_render; no projectiles_update (core.c only).

@@ -4,7 +4,9 @@ where the project breaks them, and NO effect on a project without plugins (its
 export is the same byte for byte with or without the translations registry).
 
 The plugins come from the corpus project DungeonTrials (its own copies, read
-from the zip; Platformer+ = becomingplural/GBS_PlatformerPlus@eb7488b)."""
+from the zip; Platformer+ = becomingplural/GBS_PlatformerPlus@eb7488b),
+Shmup Reloaded from Shin's gbs-plugins zip (corpus gbs-plugins-main.zip) and
+CustomProjectile ("4.1.2 and above", corpus CustomProjectile_4.1.2_and_above.zip)."""
 import json
 import os
 from pathlib import Path
@@ -22,11 +24,16 @@ ROOT = Path(__file__).resolve().parents[1]
 CORPUS = locations.CORPUS / "DungeonTrials_25.10.20.zip"
 PP = "DungeonTrials/plugins/PlatformerPlus/"
 APT = "DungeonTrials/plugins/Actors Pass Through Actors (4.1.2)/"
+SHIN = locations.CORPUS / "gbs-plugins-main.zip"
+SR = "gbs-plugins-main/Shmup Reloaded (4.1.2)/"
+SR_320 = "gbs-plugins-main/Shmup Reloaded (3.2.0)/"
+CP_ZIP = locations.CORPUS / "CustomProjectile_4.1.2_and_above.zip"
+CP = "CustomProjectile/"
 
 
-def extract(prefix, dest, engine_only=True):
+def extract(prefix, dest, engine_only=True, archive=CORPUS):
     """The plugin folder `prefix` of the corpus zip into dest (its engine/ only by default)."""
-    with zipfile.ZipFile(CORPUS) as z:
+    with zipfile.ZipFile(archive) as z:
         for name in z.namelist():
             if name.startswith(prefix) and not name.endswith("/"):
                 rel = name[len(prefix):]
@@ -156,6 +163,163 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(sorted(outputs[0]), sorted(outputs[1]))
             for name in outputs[0]:
                 self.assertEqual(outputs[0][name], outputs[1][name], name)
+
+
+def shmup_project(tmp, **case):
+    from tools.genre_oracle import project_case
+    return project_case(Path(tmp), "shmup", keep_actors=False, **case)[0]
+
+
+@unittest.skipUnless(SHIN.is_file(), "Shin's gbs-plugins zip required (corpus gbs-plugins-main.zip)")
+class ShmupReloadedTests(unittest.TestCase):
+    """Shmup Reloaded (4.1.2): states/shmup.c replaced, trigger.c change in the same unit.
+    Its ROM against the plugin's own C: tools/lab_shmup_reloaded.py."""
+
+    def test_tool_output_is_up_to_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = extract(SR, Path(tmp) / "sr", engine_only=False, archive=SHIN)
+            run = subprocess.run([sys.executable, "-B", "-m", "tools.translate_shmup_reloaded", "check",
+                                  "--plugin", str(plugin)], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_recognised_other_version_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            extract(SR, root / "plugins" / "Shooter", archive=SHIN)
+            self.assertEqual(translated.recognize(root, ["Shooter"])["shmup_reloaded"]["folder"], "Shooter")
+            extract(SR_320, root / "plugins" / "Shmup Reloaded (3.2.0)", archive=SHIN)
+            with self.assertRaises(CompileError) as caught:
+                translated.recognize(root, ["Shmup Reloaded (3.2.0)"])
+            self.assertIn("differs from the translated Shmup Reloaded", str(caught.exception))
+            self.assertIn("engine/src/states/shmup.c (modified)", str(caught.exception))
+
+    def test_replaces_the_shmup_unit(self):
+        from ngpcraft.pipeline import export_project
+        with tempfile.TemporaryDirectory() as tmp:
+            project = shmup_project(Path(tmp) / "p", triggers=[(30, 0, 3, 18, "1", None)])
+            extract(SR, project / "plugins" / "Shmup Reloaded (4.1.2)", archive=SHIN)
+            manifest = export_project(project, Path(tmp) / "out")
+            self.assertIn("plugin:shmup_reloaded", manifest["features"])
+            unit = next(u for u in manifest["runtime_units"] if u["id"] == "scene_shmup")
+            self.assertIn("Shmup Reloaded", " ".join(unit["provenance"]))
+            self.assertIn("WTFPL", unit["license"])
+            source = (Path(tmp) / "out/src/scene_actors.c").read_text(encoding="utf-8")
+            self.assertIn("void ngc_shmup_update(void) { sr_sync_in(); shmup_update(); sr_sync_out(); }", source)
+            self.assertIn("    if (tx + 1u >= 30u && tx <= 32u && ty <= 17u) hit = 0u;", source)
+            self.assertIn("#define TILE ((short)8)", source)
+            self.assertNotIn("add_signed_clamped_u16", source)        # GB Studio's shmup.c is gone
+
+    def test_wide_world_refused(self):
+        from ngpcraft.project import load_project
+        from ngpcraft.scene_genres import genre_source
+        from ngpcraft.world import wide_world
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = shmup_project(Path(tmp) / "p")
+            extract(SR, project_dir / "plugins" / "Shmup Reloaded (4.1.2)", archive=SHIN)
+            project = load_project(project_dir)
+            project.translated = translated.recognize(project_dir, ["Shmup Reloaded (4.1.2)"])
+            scene = next(s for s in project.scenes if s["type"] == "SHMUP")
+            with wide_world(True), self.assertRaisesRegex(CompileError, "Shmup Reloaded plugin over 255 tiles"):
+                genre_source(project, scene, 300, 18)
+
+    def test_no_effect_on_a_shmup_without_plugins(self):
+        """A Shoot 'Em Up project exports the same bytes with the translations registry emptied."""
+        with tempfile.TemporaryDirectory() as tmp:
+            project = shmup_project(Path(tmp) / "p", triggers=[(30, 0, 3, 18, "1", None)])
+            outputs = []
+            for empty in (False, True):
+                out = Path(tmp) / f"out{int(empty)}"
+                code = ("import sys; from pathlib import Path; import ngpcraft.translated as t; "
+                        + (f"t.TRANSLATED = Path({str(Path(tmp) / 'none')!r}); " if empty else "")
+                        + "from ngpcraft.pipeline import export_project; export_project(sys.argv[1], sys.argv[2])")
+                run = subprocess.run([sys.executable, "-B", "-c", code, str(project), str(out)],
+                                     cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                outputs.append({p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()})
+            self.assertEqual(outputs[0], outputs[1])
+
+
+@unittest.skipUnless(CP_ZIP.is_file(), "CustomProjectile zip required (corpus CustomProjectile_4.1.2_and_above.zip)")
+class CustomProjectileTests(unittest.TestCase):
+    """CustomProjectile: core/projectiles.c replaced (scene_projectiles), its fields and
+    removal native in gbvm.c. The pool against the plugin's own C (wasm and cc900):
+    tools/lab_custom_projectile.py."""
+
+    def demo(self, tmp, launches=True):
+        from tools.lab_custom_projectile import demo_project
+        plugin = extract(CP, Path(tmp) / "cp", engine_only=False, archive=CP_ZIP)
+        project = demo_project(Path(tmp) / "p", plugin)
+        if not launches:
+            gun = next((project / "project/scenes").rglob("actors/gun.gbsres"))
+            actor = json.loads(gun.read_text(encoding="utf-8"))
+            actor["updateScript"] = [e for e in actor["updateScript"] if e["command"] != "EVENT_LAUNCH_PROJECTILE"]
+            gun.write_text(json.dumps(actor, indent=2), encoding="utf-8")
+        return project
+
+    def test_tool_output_is_up_to_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = extract(CP, Path(tmp) / "cp", engine_only=False, archive=CP_ZIP)
+            run = subprocess.run([sys.executable, "-B", "-m", "tools.translate_custom_projectile", "check",
+                                  "--plugin", str(plugin)], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_recognised_modified_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            extract(CP, root / "plugins" / "Projectiles", archive=CP_ZIP)
+            self.assertEqual(translated.recognize(root, ["Projectiles"])["custom_projectile"]["folder"],
+                             "Projectiles")
+            source = root / "plugins/Projectiles/engine/src/core/projectiles.c"
+            source.write_bytes(source.read_bytes().replace(b"MAX_PROJECTILES", b"MAX_PROJECTILES ", 1))
+            with self.assertRaises(CompileError) as caught:
+                translated.recognize(root, ["Projectiles"])
+            self.assertIn("engine/src/core/projectiles.c (modified)", str(caught.exception))
+
+    def test_replaces_the_projectile_unit(self):
+        from ngpcraft.pipeline import export_project
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = export_project(self.demo(tmp), Path(tmp) / "out")
+            self.assertIn("plugin:custom_projectile", manifest["features"])
+            unit = next(u for u in manifest["runtime_units"] if u["id"] == "scene_projectiles")
+            self.assertIn("CustomProjectile", " ".join(unit["provenance"]))
+            actors = (Path(tmp) / "out/src/scene_actors.c").read_text(encoding="utf-8")
+            self.assertIn("unsigned char ngc_projectile_launch(unsigned short type, unsigned short x, "
+                          "unsigned short y, unsigned char angle)", actors)
+            self.assertIn("short cp_x[6];", actors)                                # the plugin's 6, not 5
+            self.assertLess(actors.index("proj_actor_groups[4]"), actors.index("static void cp_types"))
+            gbvm = (Path(tmp) / "out/src/gbvm.c").read_text(encoding="utf-8")
+            self.assertIn("if (ptr == 10u) set_removal_script(THIS);", gbvm)
+            self.assertIn("ngc_cp_boot();", gbvm)
+            self.assertIn("    projectile_distance = (UBYTE)6u;  /* engine field */", gbvm)
+            self.assertIn("    ngc_cp_removal_set = 0u;", gbvm)                    # RAM is not zeroed at boot
+            # The plugin stores variable NUMBERS: 40 is the export's heap index 10 (V3 keeps only
+            # the variables used), 32 is not a variable of the export (255: reads 0, writes nothing).
+            table = gbvm[gbvm.index("ngc_cp_var[256] = {"):].split("};")[0]
+            values = [v.strip() for v in table.split("{", 1)[1].split(",") if v.strip()]
+            self.assertEqual((len(values), values[40], values[32]), (256, "10u", "255u"))
+
+    def test_fields_without_projectiles_refused(self):
+        from ngpcraft.pipeline import export_project
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(CompileError, "CustomProjectile: its engine fields .* no scene launches"):
+                export_project(self.demo(tmp, launches=False), Path(tmp) / "out")
+
+    def test_no_effect_on_projectiles_without_plugins(self):
+        """A project launching projectiles exports the same bytes with the translations registry emptied."""
+        from tools.lab_projectile_events import project_case
+        with tempfile.TemporaryDirectory() as tmp:
+            project = project_case(Path(tmp) / "p")
+            outputs = []
+            for empty in (False, True):
+                out = Path(tmp) / f"out{int(empty)}"
+                code = ("import sys; from pathlib import Path; import ngpcraft.translated as t; "
+                        + (f"t.TRANSLATED = Path({str(Path(tmp) / 'none')!r}); " if empty else "")
+                        + "from ngpcraft.pipeline import export_project; export_project(sys.argv[1], sys.argv[2])")
+                run = subprocess.run([sys.executable, "-B", "-c", code, str(project), str(out)],
+                                     cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                outputs.append({p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()})
+            self.assertEqual(outputs[0], outputs[1])
 
 
 class LinkerTests(unittest.TestCase):

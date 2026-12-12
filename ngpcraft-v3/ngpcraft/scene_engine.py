@@ -53,7 +53,7 @@ AFTER_SCRIPTS = [
 
 
 def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, interactions=None, triggers=None, hits=None,
-                 shadow=False, text=False, track_front=False, stop_update=False, start_update=False, actor_states=None, read_positions=False, camera_shake=False, read_directions=False, push=False, split_moves=True, sprite_states=None, projectile_groups=None, projectile_scripts=None, projectile_modal=False, resume=False, camera_control=False, set_bounds=False, camera_properties=False, scroll_bounds=False,
+                 shadow=False, text=False, track_front=False, stop_update=False, start_update=False, actor_states=None, read_positions=False, camera_shake=False, read_directions=False, push=False, split_moves=True, sprite_states=None, projectile_groups=None, projectile_scripts=None, projectile_modal=False, projectile_custom=False, resume=False, camera_control=False, set_bounds=False, camera_properties=False, scroll_bounds=False,
                  parallax_export=False, patch=False, speedups=False):
     """scene: scene_build.EngineScene -> {path: C source}, report.
     patch: recycled palettes go through the GBVM runtime's ngc_palette_patch
@@ -152,6 +152,9 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
         files["src/scene_actors.c"] = attach_projectiles(files["src/scene_actors.c"], scene.projectiles,
             capacity=scene.projectile_capacity, bounds=scene.bounds, groups=projectile_groups,
             view_h=view_h, scripts=projectile_scripts, modal=projectile_modal, resume=resume,
+            # translated CustomProjectile (projectile_custom.py): the scene's tiles and collisions.
+            custom={"coll_w": bg.width >> 3, "coll_h": bg.height >> 3, "collisions": scene.collisions}
+            if projectile_custom else None,
             where=f"scene {scene.name}: projectiles")
     elif projectile_scripts:
         raise CompileError(f"scene {scene.name}: projectile hit bindings without reachable projectiles")

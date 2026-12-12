@@ -1,0 +1,285 @@
+{
+ "plugin": "Shmup Reloaded",
+ "upstream": {
+  "repository": "Shin's gbs-plugins (https://gbstudiolab.neocities.org/)",
+  "commit": "v1.2",
+  "path": "Shmup Reloaded (4.1.2) v1.2, 2024-09-28",
+  "license": "WTFPL",
+  "copyright": "Shin (attribution appreciated: https://gbstudiolab.neocities.org/)",
+  "engine_of_origin": "GB Studio 4.1.2 (engine 4.2.0-e1)"
+ },
+ "engine_version": "4.2.0-e1",
+ "source": "engine/src/states/shmup.c",
+ "source_sha256": "4613cdad416f38249d4d67aace170e2f47432f4661528440b77c1b04ea61e6b3",
+ "trigger_source": "engine/src/core/trigger.c",
+ "trigger_change": "trigger_activate_at: hit_trigger = trigger_at_tile(tx, ty) first; returns FALSE when hit_trigger == last_trigger (not when the tile is unchanged); last_trigger = hit_trigger only when a trigger is hit; last_trigger_tx/ty no longer written. In GB Studio 4.1.2 only the plugin's shmup.c calls trigger_activate_at: translated in the shmup unit (scene_genres.py sr_trigger_activate_at, trigger_at_tile's (tx + 1) >= x test kept)",
+ "license": "Shmup Reloaded, by Shin - https://gbstudiolab.neocities.org/\n\nShin's GB Studio plugins are licensed under the WTFPL:\n\n            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE\n                    Version 2, December 2004\n\n Everyone is permitted to copy and distribute verbatim or modified\n copies of this license document, and changing it is allowed as long\n as the name is changed.\n\n            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE\n   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION\n\n  0. You just DO WHAT THE FUCK YOU WANT TO.\n\nAttribution to Shin or https://gbstudiolab.neocities.org/ in credits is\nappreciated, but not necessary.\n",
+ "fields": [
+  {
+   "key": "SHOOTER_MOVEMENT_TYPE",
+   "cType": "define",
+   "type": "select",
+   "defaultValue": "MOVEMENT_TYPE_FREE",
+   "options": [
+    [
+     "MOVEMENT_TYPE_FREE",
+     "FIELD_FREE_MOVEMENT"
+    ],
+    [
+     "MOVEMENT_TYPE_LOCK_PERPENDICULAR",
+     "FIELD_LOCKED_MOVEMENT"
+    ]
+   ]
+  },
+  {
+   "key": "shooter_scroll_speed",
+   "cType": "UBYTE",
+   "type": "slider",
+   "defaultValue": 32
+  },
+  {
+   "key": "SHOOTER_TRIGGER_ACTIVATION",
+   "cType": "define",
+   "type": "select",
+   "defaultValue": "ON_PLAYER_COLLISION",
+   "options": [
+    [
+     "ON_PLAYER_COLLISION",
+     "FIELD_ON_PLAYER_COLLISION"
+    ],
+    [
+     "ON_SCREEN_ENTER",
+     "FIELD_ON_SCREEN_ENTER"
+    ]
+   ]
+  },
+  {
+   "key": "SHOOTER_WALL_COLLISION_GROUP",
+   "cType": "define",
+   "type": "togglebuttons",
+   "defaultValue": "COLLISION_GROUP_NONE",
+   "options": [
+    [
+     "COLLISION_GROUP_NONE",
+     "FIELD_NONE"
+    ],
+    [
+     "COLLISION_GROUP_1",
+     "1"
+    ],
+    [
+     "COLLISION_GROUP_2",
+     "2"
+    ],
+    [
+     "COLLISION_GROUP_3",
+     "3"
+    ]
+   ]
+  }
+ ],
+ "consts": {},
+ "public_variables": [
+  "shooter_dest",
+  "shooter_direction",
+  "shooter_pos",
+  "shooter_reached_end",
+  "shooter_scroll_speed"
+ ],
+ "boot_clear": [
+  "shooter_dest",
+  "shooter_direction",
+  "shooter_pos",
+  "shooter_reached_end",
+  "shooter_scroll_speed"
+ ],
+ "prelude": "/* Shmup Reloaded translated (ngpcraft/plugins_translated/shmup_reloaded, WTFPL, Shin,\n * gbstudiolab.neocities.org): its shmup.c keeps GB Studio 4.1.2 units.\n * View of the player: 4.1.2 position = 4.3.2 position >> 1 (16 subpixels per pixel,\n * int16_t); speeds in 4.1.2 units = 4.3.2 values >> 1. Written back after each call. */\n#define TILE_SIZE_PX 8\n#define ACTOR_FLAG_COLLISION 0x08\n#ifndef INPUT_RECENT_LEFT\nextern unsigned char ngc_recent_joy;      /* scene_input: input.c recent_joy */\n#define INPUT_RECENT_LEFT ((ngc_recent_joy & J_LEFT) || (!ngc_recent_joy && (ngc_joy & J_LEFT)))\n#define INPUT_RECENT_RIGHT ((ngc_recent_joy & J_RIGHT) || (!ngc_recent_joy && (ngc_joy & J_RIGHT)))\n#define INPUT_RECENT_UP ((ngc_recent_joy & J_UP) || (!ngc_recent_joy && (ngc_joy & J_UP)))\n#define INPUT_RECENT_DOWN ((ngc_recent_joy & J_DOWN) || (!ngc_recent_joy && (ngc_joy & J_DOWN)))\n#endif\n#define SR_U8(v) ((UBYTE)(unsigned char)(v))\n/* SDCC int constants, typed: cc900 folds (80 - 8) << 4 on 8 bits otherwise. */\n#define SR_SCREEN_WIDTH_HALF ((short)SCREEN_WIDTH_HALF)\n#define SR_SCREEN_HEIGHT_HALF ((short)SCREEN_HEIGHT_HALF)\n#define SR_MOVE_SPEED ((UBYTE)(act_speed[0] >> 1))\n#define SR_SCROLL_SPEED ((UBYTE)(shooter_scroll_speed >> 1))\n/* GB Studio 4.1.2 image_width / image_height: the scene in pixels (UINT16). */\n#define image_width ((UWORD)(NGC_COLL_W << 3))\n#define image_height ((UWORD)(NGC_COLL_H << 3))\n/* math.h 4.1.2 point_translate_angle on SDCC: int8 * uint8 as a 16-bit int, >> 7. */\n#define SR_TRANSLATE_ANGLE(x, y, a, speed) do { \\\n    (x) += (WORD)((short)((short)SIN(a) * (short)(speed)) >> 7); \\\n    (y) -= (WORD)((short)((short)COS(a) * (short)(speed)) >> 7); } while (0)\nstatic WORD pp_x;\nstatic WORD pp_y;\nstatic WORD pp_x_in;\nstatic WORD pp_y_in;\n/* The 4.1.2 values last written: an int16_t position (-2048..2047 px) does not fit the\n * 4.3.2 UWORD once doubled (-1 px and 2047 px are both 65504): the view keeps its own\n * value and reads act_x/act_y again only when something else moved the player. */\nstatic WORD pp_x_out;\nstatic WORD pp_y_out;\n#define SR_FLOOR32(v) ((WORD)(((short)(v) >= 0) ? ((short)(v) >> 5) : -(((short)-(v) + 31) >> 5)))\n#define SR_AX(i) ((WORD)(act_x[i] >> 1))\n#define SR_AY(i) ((WORD)(act_y[i] >> 1))\n#define SR_AB(i, k) SR_FLOOR32(act_bounds[((unsigned short)(i) << 2) + (k)])\nstatic void sr_view_reset(void)\n{\n    pp_x_out = SR_AX(0);\n    pp_y_out = SR_AY(0);\n}\nstatic void sr_sync_in(void)\n{\n    if (act_x[0] != (unsigned short)((UWORD)pp_x_out << 1)) pp_x_out = SR_AX(0);\n    if (act_y[0] != (unsigned short)((UWORD)pp_y_out << 1)) pp_y_out = SR_AY(0);\n    pp_x = pp_x_in = pp_x_out;\n    pp_y = pp_y_in = pp_y_out;\n}\nstatic void sr_sync_out(void)\n{\n    if (pp_x != pp_x_in) act_x[0] = (unsigned short)((UWORD)pp_x << 1);\n    if (pp_y != pp_y_in) act_y[0] = (unsigned short)((UWORD)pp_y << 1);\n    pp_x_out = pp_x;\n    pp_y_out = pp_y;\n}\n/* collision.h 4.1.2 bb_intersects, pixels: (pos >> 4) + bounds on both boxes. */\nstatic UBYTE sr_intersects(unsigned char i)\n{\n    WORD bx = (WORD)(SR_AX(i) >> 4);\n    WORD by = (WORD)(SR_AY(i) >> 4);\n    if (bx + SR_AB(i, 0u) > (pp_x >> 4) + SR_AB(0, 1u) || bx + SR_AB(i, 1u) < (pp_x >> 4) + SR_AB(0, 0u)) return FALSE;\n    if (by + SR_AB(i, 2u) > (pp_y >> 4) + SR_AB(0, 3u) || by + SR_AB(i, 3u) < (pp_y >> 4) + SR_AB(0, 2u)) return FALSE;\n    return TRUE;\n}\n/* actor.c 4.1.2 actor_overlapping_player(FALSE): from PLAYER.prev, collision enabled only. */\nstatic unsigned char sr_overlap_player(void)\n{\n    unsigned char i = act_prev[0];\n    while (i != 255u) {\n        if ((act_flags[i] & ACTOR_FLAG_COLLISION) && sr_intersects(i)) return i;\n        i = act_prev[i];\n    }\n    return 255u;\n}\n",
+ "c89_hoisting": [
+  {
+   "function": "shmup_init",
+   "hoisted": []
+  },
+  {
+   "function": "shmup_update",
+   "hoisted": [
+    "angle",
+    "tile_end",
+    "tile_start",
+    "tile_x",
+    "tile_y"
+   ]
+  }
+ ],
+ "adaptations": [
+  {
+   "old": "<function header>{",
+   "new": "<function header>\\n{",
+   "count": 2,
+   "reason": "one function header form, the one scene_link.py parses"
+  },
+  {
+   "old": "#define TILE 8",
+   "new": "#define TILE ((short)8)",
+   "count": 1,
+   "reason": "cc900 folds (constant - constant) << n on 8 bits ((80 - 8) << 4 = -128, measured 2026-12-12, tools/translate_shmup_reloaded.py): the plugin's int constants are typed short, SDCC's 16-bit int, which cc900 folds on 16 bits and still compares signed"
+  },
+  {
+   "old": "SCREEN_WIDTH_HALF",
+   "new": "SR_SCREEN_WIDTH_HALF",
+   "count": 10,
+   "reason": "cc900 folds (constant - constant) << n on 8 bits ((80 - 8) << 4 = -128, measured 2026-12-12, tools/translate_shmup_reloaded.py): the plugin's int constants are typed short, SDCC's 16-bit int, which cc900 folds on 16 bits and still compares signed"
+  },
+  {
+   "old": "SCREEN_HEIGHT_HALF",
+   "new": "SR_SCREEN_HEIGHT_HALF",
+   "count": 10,
+   "reason": "cc900 folds (constant - constant) << n on 8 bits ((80 - 8) << 4 = -128, measured 2026-12-12, tools/translate_shmup_reloaded.py): the plugin's int constants are typed short, SDCC's 16-bit int, which cc900 folds on 16 bits and still compares signed"
+  },
+  {
+   "old": "UINT8 shooter_scroll_speed = 16;",
+   "new": "UBYTE shooter_scroll_speed;",
+   "count": 1,
+   "reason": "engine field (4.3.2 engine.json SHMUP fields kept): set at boot by script_engine_init, as the plugin's `= 16` initializer is overwritten there in GB Studio 4.1.2"
+  },
+  {
+   "old": "direction_e shooter_direction;",
+   "new": "UBYTE shooter_direction;",
+   "count": 1,
+   "reason": "direction_e is GBVM's direction enum held in a UBYTE (DIR_DOWN..DIR_NONE)"
+  },
+  {
+   "old": "void shmup_init(void)",
+   "new": "static void shmup_init(void)",
+   "count": 1,
+   "reason": "file-local function: entered through ngc_shmup_init/update (scene_genres.py)"
+  },
+  {
+   "old": "void shmup_update(void)",
+   "new": "static void shmup_update(void)",
+   "count": 1,
+   "reason": "file-local function: entered through ngc_shmup_init/update (scene_genres.py)"
+  },
+  {
+   "old": "actor_t *hit_actor;",
+   "new": "unsigned char hit_actor;",
+   "count": 1,
+   "reason": "scene engine actors are indexes in the actor arrays, not actor_t pointers: 255 is GBVM's NULL"
+  },
+  {
+   "old": "    point16_t new_pos;",
+   "new": "    WORD new_pos_x;\n    WORD new_pos_y;",
+   "count": 1,
+   "reason": "point16_t (int16_t x, y) as two locals of the 4.1.2 view"
+  },
+  {
+   "old": "point_translate_angle(&new_pos, angle, PLAYER.move_speed);",
+   "new": "SR_TRANSLATE_ANGLE(new_pos_x, new_pos_y, angle, SR_MOVE_SPEED);",
+   "count": 1,
+   "reason": "GB Studio 4.1.2 math.h point_translate_angle: x += (SIN(a) * speed) >> 7, y -= (COS(a) * speed) >> 7 (int products, 16-bit on SDCC), on the 4.1.2 view; 4.1.2 move_speed = moveSpeed * 16, 4.3.2 = moveSpeed * 32 (generateGBVMData compileSceneActors): the 4.1.2 view moves by the 4.3.2 speed >> 1"
+  },
+  {
+   "old": "new_pos.x",
+   "new": "new_pos_x",
+   "count": 8,
+   "reason": "point16_t as two locals of the 4.1.2 view"
+  },
+  {
+   "old": "new_pos.y",
+   "new": "new_pos_y",
+   "count": 8,
+   "reason": "point16_t as two locals of the 4.1.2 view"
+  },
+  {
+   "old": "+= shooter_scroll_speed;",
+   "new": "+= SR_SCROLL_SPEED;",
+   "count": 4,
+   "reason": "engine field shooter_scroll_speed: 4.1.2 default 16, 4.3.2 default 32 (engine.json), both 1 px per frame: the 4.1.2 view scrolls by the 4.3.2 value >> 1"
+  },
+  {
+   "old": "-= shooter_scroll_speed;",
+   "new": "-= SR_SCROLL_SPEED;",
+   "count": 4,
+   "reason": "engine field shooter_scroll_speed: 4.1.2 default 16, 4.3.2 default 32 (engine.json), both 1 px per frame: the 4.1.2 view scrolls by the 4.3.2 value >> 1"
+  },
+  {
+   "old": "hit_actor = NULL;",
+   "new": "hit_actor = 255u;",
+   "count": 1,
+   "reason": "scene engine actors are indexes in the actor arrays, not actor_t pointers: 255 is GBVM's NULL"
+  },
+  {
+   "old": "hit_actor = actor_overlapping_player(FALSE);",
+   "new": "hit_actor = sr_overlap_player();",
+   "count": 1,
+   "reason": "GB Studio 4.1.2 actor.c helper ported on the 4.1.2 view (SR_PRELUDE)"
+  },
+  {
+   "old": "hit_actor != NULL && hit_actor->collision_group",
+   "new": "hit_actor != 255u && act_collision_group[hit_actor]",
+   "count": 1,
+   "reason": "scene engine actors are indexes in the actor arrays, not actor_t pointers: 255 is GBVM's NULL"
+  },
+  {
+   "old": "player_register_collision_with(hit_actor);",
+   "new": "NGC_PLAYER_COLLISION(hit_actor);",
+   "count": 1,
+   "reason": "scene engine hook (scene_genres.py), as for GB Studio's shmup.c; trigger_activate_at with the plugin's trigger.c, ported as sr_trigger_activate_at"
+  },
+  {
+   "old": "trigger_activate_at(",
+   "new": "SR_TRIGGER_ACTIVATE_AT(",
+   "count": 4,
+   "reason": "scene engine hook (scene_genres.py), as for GB Studio's shmup.c; trigger_activate_at with the plugin's trigger.c, ported as sr_trigger_activate_at"
+  },
+  {
+   "old": "(UBYTE)(tile_y + 1)",
+   "new": "SR_U8(tile_y + 1)",
+   "count": 1,
+   "reason": "UBYTE is 8-bit on the Game Boy and the plugin relies on it (a tile index wraps at 256, the loop `tile_start != tile_end` with it); scene_platform.PRELUDE's UBYTE is 16-bit: SR_U8 truncates"
+  },
+  {
+   "old": "tile_start++;",
+   "new": "tile_start = SR_U8(tile_start + 1);",
+   "count": 4,
+   "reason": "UBYTE is 8-bit on the Game Boy and the plugin relies on it (a tile index wraps at 256, the loop `tile_start != tile_end` with it); scene_platform.PRELUDE's UBYTE is 16-bit: SR_U8 truncates"
+  },
+  {
+   "old": "actor_set_dir(&PLAYER,",
+   "new": "actor_set_dir(0u,",
+   "count": 4,
+   "reason": "scene engine actor arrays: actor 0 is the player"
+  },
+  {
+   "old": "actor_set_anim_idle(&PLAYER);",
+   "new": "actor_set_anim_idle(0u);",
+   "count": 1,
+   "reason": "scene engine actor arrays: actor 0 is the player"
+  },
+  {
+   "old": "PLAYER.pos.x",
+   "new": "pp_x",
+   "count": 15,
+   "reason": "4.1.2 view of the player (SR_PRELUDE): position >> 1 (16 subpixels per pixel, int16_t point16_t), written back once per update"
+  },
+  {
+   "old": "PLAYER.pos.y",
+   "new": "pp_y",
+   "count": 13,
+   "reason": "4.1.2 view of the player (SR_PRELUDE): position >> 1 (16 subpixels per pixel, int16_t point16_t), written back once per update"
+  },
+  {
+   "old": "PLAYER.dir",
+   "new": "act_dir[0]",
+   "count": 1,
+   "reason": "scene engine actor arrays: actor 0 is the player"
+  },
+  {
+   "old": "<tile index> = <expr>;",
+   "new": "<tile index> = SR_U8(<expr>);",
+   "count": 8,
+   "reason": "UBYTE is 8-bit on the Game Boy and the plugin relies on it (a tile index wraps at 256, the loop `tile_start != tile_end` with it); scene_platform.PRELUDE's UBYTE is 16-bit: SR_U8 truncates"
+  }
+ ],
+ "unadapted": [],
+ "code": "// Shmup Reloaded plugin by Shin\n\t// pp_x and y are in subpixels\n\t// shooter_pos and shooter_dest are in subpixels\n    // camera_offset_x and y are in pixels\n\n\n\n\n#ifndef SHOOTER_HURT_IFRAMES\n#define SHOOTER_HURT_IFRAMES 10\n#endif\n\n#define TILE ((short)8)\n\nUBYTE shooter_scroll_speed;\nUBYTE shooter_reached_end;\nUWORD shooter_dest;\nUWORD shooter_pos;\nUBYTE shooter_direction;\n\nstatic void shmup_init(void)\n{\n\n    camera_offset_x = 0;\n    camera_offset_y = 0;\n    camera_deadzone_x = 0;\n    camera_deadzone_y = 0;\n\n    shooter_direction = act_dir[0];\n\n\n    if (shooter_direction == DIR_LEFT) {\n        // Right to left scrolling\n        shooter_dest = (SR_SCREEN_WIDTH_HALF - TILE) << 4;\n        shooter_pos = (image_width - SR_SCREEN_WIDTH_HALF - TILE) << 4;\n    } else if (shooter_direction == DIR_RIGHT) {\n        // Left to right scrolling\n        shooter_dest = (image_width - SR_SCREEN_WIDTH_HALF - TILE) << 4;\n        shooter_pos = (SR_SCREEN_WIDTH_HALF - TILE) << 4;\n    } else if (shooter_direction == DIR_UP) {\n        // Bottom to top scrolling\n        shooter_dest = (SR_SCREEN_HEIGHT_HALF - TILE) << 4;\n        shooter_pos = (image_height - SR_SCREEN_HEIGHT_HALF) << 4;\n    } else {\n        // Top to bottom scrolling\n        shooter_dest = (image_height - SR_SCREEN_HEIGHT_HALF - TILE) << 4;\n        shooter_pos = (SR_SCREEN_HEIGHT_HALF - TILE) << 4;\n    }\n\n    shooter_reached_end = FALSE;\n}\n\nstatic void shmup_update(void)\n{\n    UBYTE tile_start;\n    UBYTE tile_end;\n    UBYTE angle;\n    UBYTE tile_x;\n    UBYTE tile_y;\n\tunsigned char hit_actor;\n    angle = 0;\n\n    player_moving = FALSE;\n\t\n    // Check if scroll complete\n\tif (shooter_direction == DIR_RIGHT || shooter_direction == DIR_DOWN) {\n\t\tif (shooter_pos >= shooter_dest) {\n\t\t\tshooter_reached_end = TRUE;\n\t\t}\n\t} else {\n\t\tif (shooter_pos <= shooter_dest) {\n\t\t\tshooter_reached_end = TRUE;\n\t\t}\n\t}\n\t\n    // Scroll\n\tif (!shooter_reached_end) {\n\t\tif (shooter_direction == DIR_RIGHT) {\n\t\t\tshooter_pos += SR_SCROLL_SPEED;\n\t\t\tpp_x += SR_SCROLL_SPEED;\n\t\t} else if (shooter_direction == DIR_UP) {\n\t\t\tshooter_pos -= SR_SCROLL_SPEED;\n\t\t\tpp_y -= SR_SCROLL_SPEED;\n\t\t} else if (shooter_direction == DIR_LEFT) {\n\t\t\tshooter_pos -= SR_SCROLL_SPEED;\n\t\t\tpp_x -= SR_SCROLL_SPEED;\n\t\t} else {\n\t\t\tshooter_pos += SR_SCROLL_SPEED;\n\t\t\tpp_y += SR_SCROLL_SPEED;\n\t\t}\n\t}\n\n    // Player movement\n    if (INPUT_LEFT) {\n        player_moving = TRUE;\n        if (INPUT_UP) {\n            angle = ANGLE_315DEG;\n        } else if (INPUT_DOWN) {\n            angle = ANGLE_225DEG;\n        } else {\n            angle = ANGLE_270DEG;\n        }\n    } else if (INPUT_RIGHT) {\n        player_moving = TRUE;\n        if (INPUT_UP) {\n            angle = ANGLE_45DEG;\n        } else if (INPUT_DOWN) {\n            angle = ANGLE_135DEG;\n        } else {\n            angle = ANGLE_90DEG;\n        }\n    } else if (INPUT_UP) {\n        player_moving = TRUE;\n        angle = ANGLE_0DEG;\n    } else if (INPUT_DOWN) {\n        player_moving = TRUE;\n        angle = ANGLE_180DEG;\n    }\n\n    if (player_moving) {\n        WORD new_pos_x;\n    WORD new_pos_y;\n        new_pos_x = pp_x;\n        new_pos_y = pp_y;\n        SR_TRANSLATE_ANGLE(new_pos_x, new_pos_y, angle, SR_MOVE_SPEED);\n\n        // Step X\n        tile_start = SR_U8((((pp_y >> 4) + -8)    >> 3));\n        tile_end = SR_U8((((pp_y >> 4) + 7) >> 3) + 1);\n        if (angle < ANGLE_180DEG) {\n            tile_x = SR_U8(((new_pos_x >> 4) + 15) >> 3);\n            while (tile_start != tile_end) {\n\n                if (tile_at(tile_x, tile_start) & COLLISION_LEFT) {\n                    new_pos_x = (((tile_x << 3) - 15) << 4) - 1;\n                    break;\n                }\n                tile_start = SR_U8(tile_start + 1);\n            }\n            pp_x = MIN((image_width - 15 - 1) << 4, new_pos_x);\n        } else {\n            tile_x = SR_U8(((new_pos_x >> 4) + 0) >> 3);\n            while (tile_start != tile_end) {\n                if (tile_at(tile_x, tile_start) & COLLISION_RIGHT) {\n                    new_pos_x = ((((tile_x + 1) << 3) - 0) << 4) + 1;\n                    break;\n                }\n                tile_start = SR_U8(tile_start + 1);\n            }\n            // Check if overshot left edge of screen\n            if (new_pos_x <= pp_x) {\n                pp_x = MAX(0, (WORD)new_pos_x);\n            } else {\n                pp_x = 0;\n            }\n        }\n\n        // Step Y\n        tile_start = SR_U8((((pp_x >> 4) + 0)  >> 3));\n        tile_end = SR_U8((((pp_x >> 4) + 15) >> 3) + 1);\n        if (angle > ANGLE_90DEG && angle < ANGLE_270DEG) {\n            tile_y = SR_U8(((new_pos_y >> 4) + 7) >> 3);\n            while (tile_start != tile_end) {\n                if (tile_at(tile_start, tile_y) & COLLISION_TOP) {\n                    new_pos_y = ((((tile_y) << 3) - 7) << 4) - 1;\n                    break;\n                }\n                tile_start = SR_U8(tile_start + 1);\n            }\n            pp_y = new_pos_y;\n        } else {\n            tile_y = SR_U8((((new_pos_y >> 4) + -8) >> 3));\n            while (tile_start != tile_end) {\n                if (tile_at(tile_start, tile_y) & COLLISION_BOTTOM) {\n                    new_pos_y = (((SR_U8(tile_y + 1) << 3) - -8) << 4) + 1;\n                    break;\n                }\n                tile_start = SR_U8(tile_start + 1);\n            }\n            if (shooter_direction == DIR_RIGHT || shooter_direction == DIR_LEFT) {\n                pp_y = MAX(TILE << 4, (WORD)new_pos_y);\n            } else {\n                pp_y = new_pos_y;\n            }\n        }\n    }\n\t\n\t// Check collision with edges of screen\n\tif (shooter_direction == DIR_RIGHT || shooter_direction == DIR_LEFT) {\n\t\tif (pp_x < shooter_pos - (SR_SCREEN_WIDTH_HALF << 4) + (TILE << 4)) {\n\t\t\tpp_x = shooter_pos - (SR_SCREEN_WIDTH_HALF << 4) + (TILE << 4);\n\t\t} else if (pp_x > shooter_pos + (SR_SCREEN_WIDTH_HALF << 4) - (TILE << 4)) {\n\t\t\tpp_x = shooter_pos + (SR_SCREEN_WIDTH_HALF << 4) - (TILE << 4);\n\t\t}\n\t} else {\n\t\tif (pp_y < shooter_pos - (SR_SCREEN_HEIGHT_HALF - 16) * 16) {\n\t\t\tpp_y = shooter_pos - (SR_SCREEN_HEIGHT_HALF - 16) * 16;\n\t\t} else if (pp_y > shooter_pos + (SR_SCREEN_HEIGHT_HALF) * 16) {\n\t\t\tpp_y = shooter_pos + (SR_SCREEN_HEIGHT_HALF) * 16;\n\t\t}\n\t}\n\n    // Set player animation\n    if (INPUT_RECENT_UP) {\n        actor_set_dir(0u, DIR_UP, player_moving);\n    } else if (INPUT_RECENT_DOWN) {\n        actor_set_dir(0u, DIR_DOWN, player_moving);\n    } else if (INPUT_RECENT_LEFT) {\n        actor_set_dir(0u, DIR_LEFT, player_moving);\n    } else if (INPUT_RECENT_RIGHT) {\n        actor_set_dir(0u, DIR_RIGHT, player_moving);\n    } else {\n        actor_set_anim_idle(0u);\n    }\n\t\n\t// Set camera offset\n\tif (shooter_direction == DIR_RIGHT || shooter_direction == DIR_LEFT) {\n\t\tcamera_offset_x = (pp_x - shooter_pos) >> 4;\n\t} else {\n\t\tcamera_offset_y = (pp_y - shooter_pos) >> 4;\n\t}\n\n    // Check collisions\n    hit_actor = 255u;\n    if (IS_FRAME_ODD) {\n        // Check for trigger at edge of screen\n        if (shooter_direction == DIR_RIGHT) {\n\t\t    SR_TRIGGER_ACTIVATE_AT((((shooter_pos >> 4) + SR_SCREEN_WIDTH_HALF - TILE) >> 3), 0, FALSE);\n\t    } else if (shooter_direction == DIR_LEFT) {\n            SR_TRIGGER_ACTIVATE_AT((((shooter_pos >> 4) - SR_SCREEN_WIDTH_HALF + TILE * 2) >> 3), 0, FALSE);\n        } else if (shooter_direction == DIR_DOWN) {\n            SR_TRIGGER_ACTIVATE_AT(0, (((shooter_pos >> 4) + SR_SCREEN_HEIGHT_HALF) >> 3), FALSE);\n        } else {\n\t\t    SR_TRIGGER_ACTIVATE_AT(0, (((shooter_pos >> 4) - SR_SCREEN_HEIGHT_HALF + TILE * 2) >> 3), FALSE);\n\t    }\n\n        // Check for actor collisions\n        hit_actor = sr_overlap_player();\n        if (hit_actor != 255u && act_collision_group[hit_actor]) {\n            NGC_PLAYER_COLLISION(hit_actor);\n        }\n    }\n}\n"
+}

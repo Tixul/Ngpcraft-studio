@@ -31,7 +31,9 @@ CALL_NATIVES = {'plat_callback_attach':3,'plat_callback_detach':4,
                 # NGPC: background colour variant, argument on the VM stack (native_variants.py).
                 'ngc_bg_variant':7,
                 # NGPC: console clock, power off (ngpc_system.py).
-                'ngc_clock_get':8, 'ngc_shutdown':9}
+                'ngc_clock_get':8, 'ngc_shutdown':9,
+                # translated CustomProjectile: the removal script (projectile_custom.py).
+                'set_removal_script':10}
 
 
 def _runtime(kind):

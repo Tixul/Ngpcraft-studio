@@ -18,8 +18,9 @@ from .compiler import CompileError
 
 TRANSLATED = Path(__file__).with_name("plugins_translated")
 # GB Studio engine file -> the export feature of the V3 unit it becomes, and that unit.
-UNIT_FEATURES = {"states/platform.c": "platform"}
-REPLACED_UNITS = {"states/platform.c": "scene_platform"}
+UNIT_FEATURES = {"states/platform.c": "platform", "states/shmup.c": "shmup", "core/projectiles.c": "projectiles"}
+REPLACED_UNITS = {"states/platform.c": "scene_platform", "states/shmup.c": "scene_shmup",
+                  "core/projectiles.c": "scene_projectiles"}
 
 
 def file_sha(path):
@@ -64,10 +65,12 @@ def recognize(root, names):
                 continue
             found[manifest["id"]] = {"manifest": manifest, "folder": name}
             continue
-        # Closest translation: same folder name, else the most files identical by content.
+        # Closest translation: same folder name (or that name and a version, e.g.
+        # "Shmup Reloaded (3.2.0)"), else the most files identical by content.
         same = lambda m: sum(1 for p, h in files.items() if m["engine_files"].get(p) == h)
-        close = sorted((m for m in known.values() if m["name"] == name or same(m)),
-                       key=lambda m: (m["name"] != name, -same(m)))
+        named = lambda m: name == m["name"] or name.startswith(m["name"] + " (")
+        close = sorted((m for m in known.values() if named(m) or same(m)),
+                       key=lambda m: (not named(m), -same(m)))
         if close:
             refused.append(f"plugins/{name}: differs from the translated {close[0]['name']} "
                            f"({close[0]['upstream']['repository']}@{close[0]['upstream']['commit'][:7]}): "

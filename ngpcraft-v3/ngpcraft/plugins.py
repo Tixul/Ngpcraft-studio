@@ -86,6 +86,20 @@ def _arity(fn, skip=1):
             "varargs": any(p.kind == p.VAR_POSITIONAL for p in params)}
 
 
+def _sub_script(b, kind, script=None, symbol=None, extra=None, *_):
+    """scriptBuilderBase.ts _compileSubScript(type, script, inputSymbol, options): compiled by
+    V3 so the script lands in V3's additionalScripts (GB Studio's own would stay in Node)."""
+    from .gbvm.custom_events import compile_sub_script
+    if not isinstance(kind, str) or kind == "custom":
+        raise CompileError("event plugin: _compileSubScript of type custom is not offered (V3 compiles "
+                           "custom scripts itself)")
+    script = script if isinstance(script, list) else []
+    where = f"{b.source}.{kind}" if b.source else f"{kind} script"
+    return compile_sub_script(b, kind, script, symbol if isinstance(symbol, str) and symbol else None,
+                              extra if isinstance(extra, dict) else {},
+                              [f"{where}[{i}]" for i in range(len(script))])
+
+
 def _projectile(args):
     """GB Studio passes a projectile's fields one by one; V3 takes them as one entry."""
     from .projectiles import FIELDS
@@ -96,6 +110,7 @@ def _projectile(args):
 ADAPTERS = {
     "getProjectileIndex": lambda b, *fields: b.get_projectile_index(_projectile(fields)),
     "loadProjectile": lambda b, index, *fields: b.load_projectile(index, _projectile(fields)),
+    "_compileSubScript": _sub_script,
 }
 
 
