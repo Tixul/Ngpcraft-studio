@@ -33,6 +33,9 @@ import { ngpcraftDefaultV3Root } from "consts";
 
 const v3Root = process.env.NGPCRAFT_V3_HOME || ngpcraftDefaultV3Root;
 const toshibaHome = process.env.NGPC_TOSHIBA_HOME || "C:\\t900";
+// Same toolchain for the editor build and the V3 command line (both read
+// NGPCRAFT_TOOLCHAIN): Toshiba unless the run chooses "ngpcraft".
+process.env.NGPCRAFT_TOOLCHAIN = process.env.NGPCRAFT_TOOLCHAIN || "toshiba";
 const available =
   existsSync(Path.join(v3Root, "ngpcraft")) && existsSync(toshibaHome);
 

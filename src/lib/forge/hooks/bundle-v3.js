@@ -6,6 +6,10 @@
  *
  *   ngpcraft-v3/v3/ngpcraft/                 V3 Python package
  *   ngpcraft-v3/v3/docs/ECARTS_GBSTUDIO.md   gap titles (event catalogue)
+ *   ngpcraft-v3/v3/toolchains/ngpcraft/      the NgpCraft toolchain, the
+ *       default ROM toolchain (docs/TOOLCHAIN_NGPCRAFT.md); copied from
+ *       ngpcraft-v3/toolchains/ngpcraft, itself made from the PUBLIC
+ *       NgpCraft toolchain by tools/sync_ngpcraft_toolchain.py
  *   ngpcraft-v3/plugin-bridge/gbstudio_bridge.cjs   GB Studio 4.3.2 modules
  *       of the event plugin bridge, run by the editor itself
  *       (bundle-plugin-bridge.js, lib/ngpcraft/pluginBridgeHost.ts)
@@ -69,6 +73,21 @@ module.exports = async (_forgeConfig, platform) => {
   await fs.copy(packageSource, Path.join(bundleRoot, "v3", "ngpcraft"), {
     filter: (src) => !src.includes("__pycache__") && !src.endsWith(".pyc"),
   });
+  // The NgpCraft toolchain builds the ROMs by default: a package without it
+  // would fail every build, so its absence stops the packaging.
+  const toolchainSource = Path.join(v3Source, "toolchains", "ngpcraft");
+  if (!(await fs.pathExists(Path.join(toolchainSource, "SOURCE.json")))) {
+    throw new Error(
+      `NgpCraft toolchain not found in ${toolchainSource} (run ngpcraft-v3/tools/sync_ngpcraft_toolchain.py)`,
+    );
+  }
+  await fs.copy(
+    toolchainSource,
+    Path.join(bundleRoot, "v3", "toolchains", "ngpcraft"),
+    {
+      filter: (src) => !src.includes("__pycache__") && !src.endsWith(".pyc"),
+    },
+  );
   const gaps = Path.join(v3Source, "docs", "ECARTS_GBSTUDIO.md");
   if (await fs.pathExists(gaps)) {
     await fs.copy(gaps, Path.join(bundleRoot, "v3", "docs", "ECARTS_GBSTUDIO.md"));

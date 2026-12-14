@@ -51,6 +51,7 @@ import {
 import { askToolchainOnFirstRun } from "lib/ngpcraft/firstRun";
 import {
   getPython,
+  getToolchainKind,
   getToolchainPath,
   getV3Root,
   getWine,
@@ -326,7 +327,7 @@ export const createSplash = async (forceTab?: SplashTab) => {
       if (!hasCheckedForUpdate) {
         hasCheckedForUpdate = true;
         checkForUpdate();
-        // NgpCraft: first start, ask where the Toshiba toolchain is. A failing
+        // NgpCraft: first start, ask which toolchain builds the ROMs. A failing
         // question must never stop the editor (Preferences can set it).
         askToolchainOnFirstRun(splashWindow).catch((e) =>
           console.error("NgpCraft: first run toolchain question failed", e),
@@ -1372,6 +1373,7 @@ ipcMain.handle("ngpcraft:tool-defaults", async () => ({
   v3Path: await getV3Root(),
   pythonPath: getPython(),
   toolchainPath: getToolchainPath(),
+  toolchainKind: getToolchainKind(),
   winePath: getWine(),
 }));
 

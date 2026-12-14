@@ -21,6 +21,7 @@ const APIMock = {
         v3Path: "",
         pythonPath: "python",
         toolchainPath: "",
+        toolchainKind: "ngpcraft",
         winePath: "wine",
       }),
   },

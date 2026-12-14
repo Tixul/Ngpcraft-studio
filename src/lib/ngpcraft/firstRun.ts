@@ -1,14 +1,22 @@
 /*
- * NgpCraft: ask once where the Toshiba toolchain is, at the first start, when
- * none is set and none is found at the default place. The answer (or "Later")
- * is remembered; Preferences > NgpCraft changes it at any time.
+ * NgpCraft: at the first start, ask once which toolchain builds the ROMs.
+ * The NgpCraft toolchain is bundled and used by default; the user may point
+ * to the official Toshiba toolchain instead (not distributed). The answer is
+ * remembered (toolchainKind); Preferences > NgpCraft changes it at any time.
+ *
+ * Asked again once to installs made before the choice existed: a Toshiba
+ * toolchain already set, or found at the default place, is then proposed
+ * first, so an existing setup keeps building the same ROMs.
  */
 import Path from "path";
-import { BrowserWindow, dialog } from "electron";
+import { BrowserWindow, dialog, MessageBoxOptions } from "electron";
 import { readdir } from "fs-extra";
 import settings from "electron-settings";
 import l10n from "shared/lib/lang/l10n";
-import { NGPCRAFT_SETTINGS } from "shared/lib/ngpcraft/settingsKeys";
+import {
+  NGPCRAFT_SETTINGS,
+  isNgpcToolchainKind,
+} from "shared/lib/ngpcraft/settingsKeys";
 import { getToolchainPath } from "lib/ngpcraft/v3Paths";
 
 // Entry of `folder` named `name`, ignoring case like the V3 (ngpcraft/
@@ -28,7 +36,10 @@ const entry = async (
 };
 
 // cc900 in the folder itself or in its BIN folder (V3 locate).
-const hasCompiler = async (folder: string) => {
+export const hasToshibaCompiler = async (folder: string) => {
+  if (!folder) {
+    return false;
+  }
   if (await entry(folder, "cc900.exe")) {
     return true;
   }
@@ -36,41 +47,72 @@ const hasCompiler = async (folder: string) => {
   return Boolean(bin && (await entry(bin, "cc900.exe")));
 };
 
+const showBox = async (
+  parent: BrowserWindow | null,
+  options: MessageBoxOptions,
+) =>
+  parent
+    ? dialog.showMessageBox(parent, options)
+    : dialog.showMessageBox(options);
+
+const pickFolder = async (
+  parent: BrowserWindow | null,
+): Promise<string | undefined> => {
+  const options = { properties: ["openDirectory" as const] };
+  const picked = parent
+    ? await dialog.showOpenDialog(parent, options)
+    : await dialog.showOpenDialog(options);
+  return !picked.canceled && picked.filePaths[0]
+    ? picked.filePaths[0]
+    : undefined;
+};
+
 export const askToolchainOnFirstRun = async (
   parent: BrowserWindow | null,
 ): Promise<void> => {
-  if (settings.get(NGPCRAFT_SETTINGS.toolchainAsked)) {
+  if (isNgpcToolchainKind(settings.get(NGPCRAFT_SETTINGS.toolchainKind))) {
     return;
   }
   const current = getToolchainPath();
-  if (current && (await hasCompiler(current))) {
-    settings.set(NGPCRAFT_SETTINGS.toolchainAsked, true);
-    return;
-  }
-  const options = {
-    type: "question" as const,
+  const found = await hasToshibaCompiler(current);
+  const { response } = await showBox(parent, {
+    type: "question",
     buttons: [
-      l10n("DIALOG_NGPC_TOOLCHAIN_CHOOSE"),
-      l10n("DIALOG_NGPC_TOOLCHAIN_LATER"),
+      l10n("DIALOG_NGPC_TOOLCHAIN_USE_NGPCRAFT"),
+      found
+        ? l10n("DIALOG_NGPC_TOOLCHAIN_USE_FOUND", { folder: current })
+        : l10n("DIALOG_NGPC_TOOLCHAIN_CHOOSE"),
     ],
-    defaultId: 0,
-    cancelId: 1,
+    defaultId: found ? 1 : 0,
+    cancelId: 0,
     title: l10n("DIALOG_NGPC_TOOLCHAIN_TITLE"),
     message: l10n("DIALOG_NGPC_TOOLCHAIN_MESSAGE"),
     detail: l10n("DIALOG_NGPC_TOOLCHAIN_DETAIL"),
-  };
-  const { response } = parent
-    ? await dialog.showMessageBox(parent, options)
-    : await dialog.showMessageBox(options);
-  settings.set(NGPCRAFT_SETTINGS.toolchainAsked, true);
-  if (response !== 0) {
+  });
+  if (response !== 1) {
+    settings.set(NGPCRAFT_SETTINGS.toolchainKind, "ngpcraft");
     return;
   }
-  const pickOptions = { properties: ["openDirectory" as const] };
-  const picked = parent
-    ? await dialog.showOpenDialog(parent, pickOptions)
-    : await dialog.showOpenDialog(pickOptions);
-  if (!picked.canceled && picked.filePaths[0]) {
-    settings.set(NGPCRAFT_SETTINGS.toolchainPath, picked.filePaths[0]);
+  if (found) {
+    settings.set(NGPCRAFT_SETTINGS.toolchainKind, "toshiba");
+    return;
   }
+  const folder = await pickFolder(parent);
+  if (folder && (await hasToshibaCompiler(folder))) {
+    settings.set(NGPCRAFT_SETTINGS.toolchainPath, folder);
+    settings.set(NGPCRAFT_SETTINGS.toolchainKind, "toshiba");
+    return;
+  }
+  // No folder, or no cc900 in it: the NgpCraft toolchain builds, and the
+  // user is told where to change it.
+  settings.set(NGPCRAFT_SETTINGS.toolchainKind, "ngpcraft");
+  await showBox(parent, {
+    type: "info",
+    buttons: ["OK"],
+    title: l10n("DIALOG_NGPC_TOOLCHAIN_TITLE"),
+    message: folder
+      ? l10n("DIALOG_NGPC_TOOLCHAIN_NO_CC900", { folder })
+      : l10n("DIALOG_NGPC_TOOLCHAIN_KEEP_NGPCRAFT"),
+    detail: l10n("DIALOG_NGPC_TOOLCHAIN_CHANGE_LATER"),
+  });
 };

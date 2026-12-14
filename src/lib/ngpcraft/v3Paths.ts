@@ -8,7 +8,8 @@
  *      application;
  *   4. default (development checkout, usual install folder).
  *
- * Off Windows, the Toshiba tools (Windows programs) run through Wine: the V3
+ * The ROM is built by the NgpCraft toolchain bundled with the V3 unless the
+ * Toshiba one is chosen (getToolchainKind). Off Windows, the Toshiba tools (Windows programs) run through Wine: the V3
  * starts them with the Wine it receives as NGPCRAFT_WINE (v3Env), on the
  * real toolchain, since cc900 itself starts thc1/thc2/asm900 inside Wine.
  */
@@ -17,7 +18,11 @@ import { existsSync } from "fs";
 import { pathExists } from "fs-extra";
 import settings from "electron-settings";
 import { ngpcraftDefaultV3Root } from "consts";
-import { NGPCRAFT_SETTINGS } from "shared/lib/ngpcraft/settingsKeys";
+import {
+  NGPCRAFT_SETTINGS,
+  NgpcToolchainKind,
+  isNgpcToolchainKind,
+} from "shared/lib/ngpcraft/settingsKeys";
 import { bundledPluginBridge } from "lib/ngpcraft/pluginBridgeHost";
 
 export { NGPCRAFT_SETTINGS };
@@ -76,6 +81,18 @@ export const getToolchainPath = (): string =>
   fromSettings(NGPCRAFT_SETTINGS.toolchainPath) ||
   process.env.NGPC_TOSHIBA_HOME ||
   (isWindows ? "C:\\t900" : "");
+
+// Toolchain that builds the ROM: Preferences, then NGPCRAFT_TOOLCHAIN, then
+// the NgpCraft toolchain bundled with the V3 (ngpcraft-v3/toolchains/ngpcraft,
+// docs/TOOLCHAIN_NGPCRAFT.md). The Toshiba one is used only when chosen.
+export const getToolchainKind = (): NgpcToolchainKind => {
+  const chosen = fromSettings(NGPCRAFT_SETTINGS.toolchainKind);
+  if (isNgpcToolchainKind(chosen)) {
+    return chosen;
+  }
+  const fromEnv = process.env.NGPCRAFT_TOOLCHAIN;
+  return isNgpcToolchainKind(fromEnv) ? fromEnv : "ngpcraft";
+};
 
 export const getWine = (): string =>
   fromSettings(NGPCRAFT_SETTINGS.winePath) ||

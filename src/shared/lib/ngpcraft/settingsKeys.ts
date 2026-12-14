@@ -8,6 +8,16 @@ export const NGPCRAFT_SETTINGS = {
   pythonPath: "ngpcraftPythonPath",
   toolchainPath: "ngpcraftToolchainPath",
   winePath: "ngpcraftWinePath",
-  // Set once the first-run question about the toolchain was answered.
-  toolchainAsked: "ngpcraftToolchainAsked",
+  // Which toolchain builds the ROM: "ngpcraft" (included, the default) or
+  // "toshiba" (the official cc900, at toolchainPath).
+  toolchainKind: "ngpcraftToolchainKind",
 } as const;
+
+export type NgpcToolchainKind = "ngpcraft" | "toshiba";
+
+export const NGPC_TOOLCHAIN_KINDS: NgpcToolchainKind[] = ["ngpcraft", "toshiba"];
+
+export const isNgpcToolchainKind = (
+  value: unknown,
+): value is NgpcToolchainKind =>
+  value === "ngpcraft" || value === "toshiba";

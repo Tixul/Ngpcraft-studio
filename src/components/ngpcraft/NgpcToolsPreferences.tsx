@@ -1,23 +1,47 @@
 /*
- * NgpCraft: Preferences > NgpCraft. Where the ROM build tools are: the
- * Toshiba toolchain, Python, Wine (Linux / macOS) and, for development, the
- * V3 folder. An empty field uses the default, shown as placeholder.
+ * NgpCraft: Preferences > NgpCraft. Which toolchain builds the ROMs (the
+ * included NgpCraft one, or the Toshiba one and its folder), Python, Wine
+ * (Linux / macOS, Toshiba only) and, for development, the V3 folder. An
+ * empty field uses the default, shown as placeholder.
  */
 import React, { useCallback, useEffect, useState } from "react";
 import styled from "styled-components";
 import API from "renderer/lib/api";
 import l10n from "shared/lib/lang/l10n";
-import { FormRow } from "ui/form/layout/FormLayout";
+import { FormField, FormRow } from "ui/form/layout/FormLayout";
+import { Select } from "ui/form/Select";
+import { SingleValue } from "react-select";
 import { TextField } from "ui/form/TextField";
 import { Button } from "ui/buttons/Button";
 import { DotsIcon } from "ui/icons/Icons";
-import { NGPCRAFT_SETTINGS } from "shared/lib/ngpcraft/settingsKeys";
+import {
+  NGPCRAFT_SETTINGS,
+  NGPC_TOOLCHAIN_KINDS,
+  NgpcToolchainKind,
+  isNgpcToolchainKind,
+} from "shared/lib/ngpcraft/settingsKeys";
+
+interface KindOption {
+  value: NgpcToolchainKind;
+  label: string;
+}
+
+const kindLabel = (kind: NgpcToolchainKind) =>
+  kind === "toshiba"
+    ? l10n("FIELD_NGPC_TOOLCHAIN_KIND_TOSHIBA")
+    : l10n("FIELD_NGPC_TOOLCHAIN_KIND_NGPCRAFT");
 
 type ToolKey = "toolchainPath" | "pythonPath" | "winePath" | "v3Path";
 
 const Heading = styled.div`
   font-weight: bold;
   margin-bottom: 8px;
+`;
+
+const Info = styled.div`
+  margin: 4px 0 10px;
+  font-size: 11px;
+  opacity: 0.8;
 `;
 
 const Report = styled.pre<{ $ok: boolean }>`
@@ -44,11 +68,13 @@ export const NgpcToolsPreferences = () => {
     v3Path: "",
   });
   const [isWindows, setIsWindows] = useState(true);
+  const [kind, setKind] = useState<NgpcToolchainKind>("ngpcraft");
   const [report, setReport] = useState<{ ok: boolean; lines: string[] }>();
 
   const refreshDefaults = useCallback(async () => {
     const tools = await API.ngpcraft.toolDefaults();
     setIsWindows(tools.isWindows);
+    setKind(tools.toolchainKind);
     setDefaults({
       toolchainPath: tools.toolchainPath,
       pythonPath: tools.pythonPath,
@@ -99,6 +125,24 @@ export const NgpcToolsPreferences = () => {
     [save],
   );
 
+  const onChangeKind = useCallback(
+    async (value: NgpcToolchainKind) => {
+      if (!isNgpcToolchainKind(value)) {
+        return;
+      }
+      setKind(value);
+      await API.settings.set(NGPCRAFT_SETTINGS.toolchainKind, value);
+      setReport(undefined);
+      await refreshDefaults();
+    },
+    [refreshDefaults],
+  );
+
+  const kindOptions: KindOption[] = NGPC_TOOLCHAIN_KINDS.map((value) => ({
+    value,
+    label: kindLabel(value),
+  }));
+
   const onCheck = useCallback(async () => {
     setReport(await API.ngpcraft.checkTools());
   }, []);
@@ -129,12 +173,30 @@ export const NgpcToolsPreferences = () => {
   return (
     <>
       <Heading>{l10n("FIELD_NGPC_TOOLS")}</Heading>
-      {field(
-        "toolchainPath",
-        l10n("FIELD_NGPC_TOOLCHAIN_PATH"),
-        l10n("FIELD_NGPC_TOOLCHAIN_PATH_INFO"),
-        "folder",
-      )}
+      <FormRow>
+        <FormField
+          name={NGPCRAFT_SETTINGS.toolchainKind}
+          label={l10n("FIELD_NGPC_TOOLCHAIN_KIND")}
+        >
+          <Select
+            value={kindOptions.find((option) => option.value === kind)}
+            options={kindOptions}
+            onChange={(newValue: SingleValue<KindOption>) => {
+              if (newValue) {
+                onChangeKind(newValue.value);
+              }
+            }}
+          />
+        </FormField>
+      </FormRow>
+      <Info>{l10n("FIELD_NGPC_TOOLCHAIN_KIND_INFO")}</Info>
+      {kind === "toshiba" &&
+        field(
+          "toolchainPath",
+          l10n("FIELD_NGPC_TOOLCHAIN_PATH"),
+          l10n("FIELD_NGPC_TOOLCHAIN_PATH_INFO"),
+          "folder",
+        )}
       {field(
         "pythonPath",
         l10n("FIELD_NGPC_PYTHON_PATH"),
@@ -142,6 +204,7 @@ export const NgpcToolsPreferences = () => {
         "file",
       )}
       {!isWindows &&
+        kind === "toshiba" &&
         field(
           "winePath",
           l10n("FIELD_NGPC_WINE_PATH"),

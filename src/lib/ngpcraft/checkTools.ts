@@ -1,13 +1,15 @@
 /*
  * NgpCraft: check the tools a ROM build needs (Preferences > NgpCraft >
- * Check): the V3 folder, Python 3.10+, the Toshiba toolchain (through Wine
- * off Windows), with the V3's own `check-toolchain` command.
+ * Check): the V3 folder, Python 3.10+, then the chosen toolchain with the
+ * V3's own `check-toolchain` command: the NgpCraft one bundled with the V3,
+ * or the Toshiba one (through Wine off Windows).
  */
 import Path from "path";
 import { spawnSync } from "child_process";
 import { pathExists } from "fs-extra";
 import {
   getPython,
+  getToolchainKind,
   getToolchainPath,
   getV3Root,
   getWine,
@@ -48,6 +50,34 @@ export const checkNgpcTools = async (): Promise<NgpcToolsReport> => {
     fail(`${versionText} is too old (3.10 or newer needed): "${python}"`);
   } else {
     lines.push(`✓ ${versionText}: ${python}`);
+  }
+
+  const kind = getToolchainKind();
+  if (kind === "ngpcraft") {
+    if (!ok) {
+      lines.push("… NgpCraft toolchain (checked once the above is fixed)");
+      return { ok, lines };
+    }
+    const check = spawnSync(
+      python,
+      ["-B", "-m", "ngpcraft", "check-toolchain", "--toolchain-kind", kind],
+      { cwd: v3Root, encoding: "utf8", env: v3Env() },
+    );
+    try {
+      const report = JSON.parse(check.stdout);
+      if (report.ready) {
+        lines.push(
+          `✓ NgpCraft toolchain ${report.version ?? ""}: ${report.root ?? ""}`,
+        );
+      } else {
+        fail(
+          `NgpCraft toolchain incomplete (${report.root ?? v3Root}), missing: ${(report.missing ?? []).join(", ")}`,
+        );
+      }
+    } catch (e) {
+      fail(`NgpCraft toolchain check failed: ${check.stderr || check.stdout}`);
+    }
+    return { ok, lines };
   }
 
   if (!isWindows) {

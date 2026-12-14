@@ -38,14 +38,17 @@ import {
 import type { NgpcSceneBudget } from "shared/lib/ngpcraft/sceneBudget";
 import {
   getPython,
+  getToolchainKind,
   getToolchainPath,
   getV3Root,
   v3Env,
 } from "lib/ngpcraft/v3Paths";
+import type { NgpcToolchainKind } from "shared/lib/ngpcraft/settingsKeys";
 
 interface V3Tools {
   v3Root: string;
   python: string;
+  toolchainKind: NgpcToolchainKind;
   toolchainHome: string;
 }
 
@@ -232,7 +235,11 @@ const runV3 = async (
     ["-B", "-m", "ngpcraft", ...args],
     {
       cwd: tools.v3Root,
-      env: v3Env({ NGPC_TOSHIBA_HOME: tools.toolchainHome }),
+      env: v3Env(
+        tools.toolchainKind === "toshiba"
+          ? { NGPC_TOSHIBA_HOME: tools.toolchainHome }
+          : {},
+      ),
     },
     {
       onLog: (line) => {
@@ -287,14 +294,16 @@ export const buildWithV3 = async (
       `NgpCraft V3 not found in ${v3Root}. Set its folder in Preferences > NgpCraft.`,
     );
   }
-  if (!getToolchainPath()) {
+  const toolchainKind = getToolchainKind();
+  if (toolchainKind === "toshiba" && !getToolchainPath()) {
     throw new Error(
-      "Toshiba toolchain not set. Set its folder in Preferences > NgpCraft.",
+      "Toshiba toolchain not set. Set its folder in Preferences > NgpCraft, or choose the NgpCraft toolchain there.",
     );
   }
   const tools: V3Tools = {
     v3Root,
     python: getPython(),
+    toolchainKind,
     toolchainHome: getToolchainPath(),
   };
   const snapshotRoot = Path.join(outputRoot, "project");
@@ -306,7 +315,11 @@ export const buildWithV3 = async (
   await remove(Path.join(outputRoot, "preview"));
 
   progress(
-    `NgpCraft V3: ${tools.v3Root} | toolchain: ${getToolchainPath()} | python: ${tools.python}`,
+    `NgpCraft V3: ${tools.v3Root} | toolchain: ${
+      toolchainKind === "toshiba"
+        ? `Toshiba ${tools.toolchainHome}`
+        : "NgpCraft (included)"
+    } | python: ${tools.python}`,
   );
   progress("NgpCraft: writing project snapshot...");
   await writeSnapshot(
@@ -359,7 +372,16 @@ export const buildWithV3 = async (
   }
 
   progress("NgpCraft V3: build-rom...");
-  await runV3(["build-rom", exportRoot], countedOptions, tools);
+  if (toolchainKind === "ngpcraft") {
+    progress(
+      "NgpCraft toolchain: the first build compiles and keeps the engine in a cache, it can take a minute; the next builds are much faster.",
+    );
+  }
+  await runV3(
+    ["build-rom", exportRoot, "--toolchain-kind", toolchainKind],
+    countedOptions,
+    tools,
+  );
 
   const report = await readJSON(
     Path.join(exportRoot, "rom", "build-report.json"),

@@ -5,7 +5,8 @@ NgpCraft Studio makes **Neo Geo Pocket Color** games with the
 4.3.2: you build scenes, actors and scripts exactly as in GB Studio, and the
 project is compiled into an NGPC ROM by the **NgpCraft V3 compiler**
 (`ngpcraft-v3/`), which turns each game into C code made only of what that
-game uses, then builds it with the Toshiba TLCS-900 toolchain.
+game uses, then builds it with the included NgpCraft toolchain (or, if you
+choose it, the official Toshiba TLCS-900 toolchain).
 
 > Work in progress. Not affiliated with GB Studio, Chris Maltby or SNK.
 >
@@ -41,9 +42,15 @@ game uses, then builds it with the Toshiba TLCS-900 toolchain.
 
 ## Requirements
 
-- **Toshiba TLCS-900 toolchain** (`cc900`, `asm900`, `tulink`, `tuconv`), not
-  distributed: set its folder in *Preferences → NgpCraft* (asked at first
-  start). Linux and macOS run it with Wine.
+- **Toolchain**: the free **NgpCraft toolchain** is included and used by
+  default, nothing to install. It is still in alpha: its ROMs can differ
+  slightly from the Toshiba ones, a compiler bug remains possible, and the
+  first build is longer (the engine is compiled once and cached). Known
+  problems: `ngpcraft-v3/docs/TOOLCHAIN_NGPCRAFT.md`.
+- **Toshiba TLCS-900 toolchain** (`cc900`, `asm900`, `tulink`, `tuconv`),
+  optional and not distributed: choose it at first start or in
+  *Preferences → NgpCraft → Toolchain*, and set its folder. Linux and macOS
+  run it with Wine.
 - **C library**: none needed. ROMs are linked with NgpCraft's free library
   (`ngpcraft-v3/ngpcraft/lib/`, replaces the kit's `system.lib` and
   `c900ml.lib`; only the routines a game calls are pulled in). To use the
@@ -70,7 +77,9 @@ The editor finds the compiler in `ngpcraft-v3/`. Packages:
 
 - Editor: `yarn test` (Jest). The NgpCraft tests are in `test/ngpcraft/`;
   those that build ROMs need the compiler and the Toshiba toolchain
-  (`NGPC_TOSHIBA_HOME`, default `C:\t900`) and are skipped otherwise.
+  (`NGPC_TOSHIBA_HOME`, default `C:\t900`) and are skipped otherwise. They
+  build with the Toshiba toolchain; `NGPCRAFT_TOOLCHAIN=ngpcraft` runs them
+  with the NgpCraft toolchain.
 - Compiler: `cd ngpcraft-v3 && python -m unittest discover -s tests`. Tests
   that build and run ROMs need `NGC_TEST_TOSHIBA`, `NGC_TEST_EMULATOR`
   (NgpCraft emulator checkout) and `NGC_TEST_BIOS` (your own BIOS dump, not

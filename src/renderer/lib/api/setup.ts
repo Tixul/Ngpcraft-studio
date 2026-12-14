@@ -82,6 +82,7 @@ import { EngineSchema } from "lib/project/loadEngineSchema";
 import { HexPalette } from "shared/lib/tiles/autoColor";
 import { ScriptDataTable } from "shared/lib/scriptDataTable/types";
 import type { WebTemplateInfo } from "shared/lib/webTemplates/types";
+import type { NgpcToolchainKind } from "shared/lib/ngpcraft/settingsKeys";
 
 interface L10NLookup {
   [key: string]: string | boolean | undefined;
@@ -213,6 +214,7 @@ const APISetup = {
       v3Path: string;
       pythonPath: string;
       toolchainPath: string;
+      toolchainKind: NgpcToolchainKind;
       winePath: string;
     }> => ipcRenderer.invoke("ngpcraft:tool-defaults"),
   },

@@ -74,6 +74,9 @@ def main():
     cmd.add_argument("--out", required=True, type=Path, help="new folder: project copy and export")
     cmd = subs.add_parser("check-toolchain")
     cmd.add_argument("--toolchain", type=Path)
+    cmd.add_argument("--toolchain-kind", choices=("toshiba", "ngpcraft"),
+                     help="toshiba (cc900, the user's toolchain) or ngpcraft (the free NgpCraft "
+                          "toolchain, bundled); default: NGPCRAFT_TOOLCHAIN, else toshiba")
     cmd = subs.add_parser("build-rom")
     cmd.add_argument("export_dir", type=Path)
     cmd.add_argument("--toolchain", type=Path)
@@ -81,6 +84,9 @@ def main():
                      help="library linked last: ngpcraft (free NgpCraft library, default), "
                           "official (c900ml.lib + system.lib from the toolchain folder) or none; "
                           "default also settable with the NGPCRAFT_LIB environment variable")
+    cmd.add_argument("--toolchain-kind", choices=("toshiba", "ngpcraft"),
+                     help="toshiba (cc900, the user's toolchain) or ngpcraft (the free NgpCraft "
+                          "toolchain, bundled); default: NGPCRAFT_TOOLCHAIN, else toshiba")
     cmd = subs.add_parser("compile-objects")
     cmd.add_argument("export_dir", type=Path)
     cmd.add_argument("--toolchain", type=Path)
@@ -135,11 +141,12 @@ def main():
             from .music_preview import build_preview
             result = build_preview(args.project, args.music, args.out)
         elif args.command == "check-toolchain":
-            result = locate(args.toolchain)
+            from .toolchain import check_toolchain
+            result = check_toolchain(args.toolchain, args.toolchain_kind)
         elif args.command == "compile-objects":
             result = compile_objects(args.export_dir, args.toolchain)
         elif args.command == "build-rom":
-            result = build_rom(args.export_dir, args.toolchain, args.lib)
+            result = build_rom(args.export_dir, args.toolchain, args.lib, args.toolchain_kind)
         elif args.project.is_dir():
             # A GB Studio project directory (ngpcraft-project/1).
             from .pipeline import export_project, plan_project

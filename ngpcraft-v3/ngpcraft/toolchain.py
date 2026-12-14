@@ -299,20 +299,42 @@ def audit_link_map(text, features, objects, extra_publics=(), libraries=()):
         raise CompileError("link map contains no recognized sections")
     libraries = {Path(str(l)).name.lower() for l in libraries}
     lib_sections = [s for s in sections if s["object"].lower() in libraries]
-    for section in sections:
-        if section["object"] not in objects and section not in lib_sections:
-            raise CompileError("unexpected object in link map: " + section["object"])
-        if section["section"] not in ("f_area", "f_const", "f_code"):
-            raise CompileError("bootstrap does not support section " + section["section"])
-        start, limit = (0x4000, 0x6C00) if section["region"] == "ram" else (0x200000, 0x3F0000)
-        if not start <= section["address"] <= section["address"] + section["bytes"] <= limit:
-            raise CompileError("section outside permitted memory")
     if "Symbol table for" not in text:
         raise CompileError("link map has no symbol table")
     symbols = {}
     for match in re.finditer(r"^\s*(_[A-Za-z0-9_]+)\s+([0-9A-Fa-f]+)\s+(f_\w+)",
                              text.split("Symbol table for", 1)[1], re.M):
         symbols[match[1]] = {"address": int(match[2], 16), "section": match[3]}
+    modules = []
+    for match in re.finditer(r"^\s*(\S+)\s+\(([^)]*)\)\s*$", text, re.M):
+        if Path(match[1].replace("\\", "/")).name.lower() in libraries:
+            modules += match[2].split()
+    return check_link(sections, symbols, lib_sections, modules, features, objects, extra_publics)
+
+
+def audit_ngpcraft_map(text, features, objects, extra_publics=(), libraries=()):
+    """audit_link_map for the NgpCraft linker (toolchain_ngpcraft.read_map): a section of
+    a source that is not one of the export's objects is a library module's, accepted
+    only when a library was linked (its module = that source)."""
+    from .toolchain_ngpcraft import read_map
+    sections, symbols = read_map(text, objects)
+    lib_sections = [s for s in sections if s["object"] not in objects] if libraries else []
+    modules = sorted({Path(s["object"]).stem for s in lib_sections})
+    return check_link(sections, symbols, lib_sections, modules, features, objects, extra_publics,
+                      allowed=("f_area", "f_const", "f_code", "f_data"))
+
+
+def check_link(sections, symbols, lib_sections, modules, features, objects, extra_publics,
+               allowed=("f_area", "f_const", "f_code")):
+    """The checks of audit_link_map, whatever linker wrote the map."""
+    for section in sections:
+        if section["object"] not in objects and section not in lib_sections:
+            raise CompileError("unexpected object in link map: " + section["object"])
+        if section["section"] not in allowed:
+            raise CompileError("bootstrap does not support section " + section["section"])
+        start, limit = (0x4000, 0x6C00) if section["region"] == "ram" else (0x200000, 0x3F0000)
+        if not start <= section["address"] <= section["address"] + section["bytes"] <= limit:
+            raise CompileError("section outside permitted memory")
     if set(objects) != linked_objects(features):
         raise CompileError("object list does not match selected runtime units")
     # Scene functions called directly from another engine file (scene_link.direct_calls),
@@ -328,10 +350,6 @@ def audit_link_map(text, features, objects, extra_publics=(), libraries=()):
     if set(symbols) != expected:
         raise CompileError(f"unexpected/missing public symbols: extra={sorted(set(symbols)-expected)}, missing={sorted(expected-set(symbols))}")
     stack = check_stack_reserve(sections)
-    modules = []
-    for match in re.finditer(r"^\s*(\S+)\s+\(([^)]*)\)\s*$", text, re.M):
-        if Path(match[1].replace("\\", "/")).name.lower() in libraries:
-            modules += match[2].split()
     return {"sections": sections, "public_symbols": symbols,
             "library_modules": modules, "library_symbols": sorted(lib_symbols),
             "static_ram_bytes": sum(s["bytes"] for s in sections if s["region"] == "ram"),
@@ -358,7 +376,27 @@ def save_image_limit(size):
     return chip, chip - 0x8000
 
 
-def build_rom(export_dir, toolchain_root=None, lib=None):
+TOOLCHAIN_KINDS = ("toshiba", "ngpcraft")
+
+
+def toolchain_kind(kind=None):
+    """Which toolchain builds the ROM: `kind`, else NGPCRAFT_TOOLCHAIN, else toshiba
+    (the editor passes its choice: NgpCraft by default, docs/TOOLCHAIN_NGPCRAFT.md)."""
+    raw = (kind or os.environ.get("NGPCRAFT_TOOLCHAIN") or "toshiba").strip().lower()
+    if raw not in TOOLCHAIN_KINDS:
+        raise CompileError(f"toolchain {raw!r}: expected toshiba or ngpcraft")
+    return raw
+
+
+def check_toolchain(root=None, kind=None):
+    """check-toolchain: the chosen toolchain's state."""
+    if toolchain_kind(kind) == "ngpcraft":
+        from .toolchain_ngpcraft import locate as locate_ngpcraft
+        return locate_ngpcraft(root)
+    return {"kind": "toshiba", **locate(root)}
+
+
+def build_rom(export_dir, toolchain_root=None, lib=None, kind=None):
     root = Path(export_dir).resolve()
     manifest = json.loads((root / "export.json").read_text(encoding="utf-8"))
     if manifest.get("target") != "ngpc-rom":
@@ -369,6 +407,14 @@ def build_rom(export_dir, toolchain_root=None, lib=None):
     dest = root / "rom"
     if dest.exists() and any(dest.iterdir()):
         raise CompileError("ROM directory is not empty; use a fresh export")
+    if toolchain_kind(kind) == "ngpcraft":
+        linked = _link_ngpcraft(root, manifest, dest, toolchain_root, lib)
+    else:
+        linked = _link_toshiba(root, manifest, dest, toolchain_root, lib)
+    return _finish_rom(dest, manifest, linked)
+
+
+def _link_toshiba(root, manifest, dest, toolchain_root, lib):
     compiled = compile_objects(root, toolchain_root)
     info = locate(toolchain_root)
     dest.mkdir(exist_ok=True)
@@ -393,14 +439,61 @@ def build_rom(export_dir, toolchain_root=None, lib=None):
                                extra_publics(manifest), libs)
     run("tuconv", ["-Fs24", "game.abs"])
     run("s242ngp", ["game.s24"])
-    raw = dest / "game.ngp"
-    data = raw.read_bytes()
+    return {"data": (dest / "game.ngp").read_bytes(), "objects": compiled["objects"],
+            "compiler_sha256": compiled["compiler_sha256"], "tool_output": logs, "link_audit": link_audit,
+            "library": {"choice": lib_kind, "files": [Path(l).name for l in libs]},
+            "toolchain": {"kind": "toshiba"}}
+
+
+def _link_ngpcraft(root, manifest, dest, toolchain_root, lib):
+    """toolchain_ngpcraft: the export's sources (verified as compile_objects does), its
+    compiler and linker, the same audit on its map."""
+    from . import toolchain_ngpcraft as ngpcraft
+    info = ngpcraft.locate(toolchain_root)
+    if not info["ready"]:
+        raise CompileError("NgpCraft toolchain incomplete in " + info["root"] + ": " + ", ".join(info["missing"]))
+    validate_export_selection(manifest)
+    objects = []
+    for relative, expected in manifest["sha256"].items():
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            raise CompileError("manifest path escapes export directory")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise CompileError(f"export changed: {relative}; export again into a clean directory")
+    for relative in manifest["sources"]:
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or relative not in manifest["sha256"] or path.suffix != ".c":
+            raise CompileError("unverified source in export manifest")
+        objects.append(path.stem + ".rel")
+    if len(set(objects)) != len(objects):
+        raise CompileError("duplicate object basenames")
+    lib_kind = LIB_CHOICES.get((lib or os.environ.get("NGPCRAFT_LIB") or "ngpcraft").strip().lower())
+    if lib_kind is None:
+        raise CompileError(f"library {lib!r}: expected ngpcraft, official or none")
+    libs = ngpcraft.libraries(info, lib_kind)
+    dest.mkdir(exist_ok=True)
+    report, output = ngpcraft.run_driver(info, root, dest, libs)
+    data = (dest / "game.bin").read_bytes()
+    link_audit = audit_ngpcraft_map((dest / "game.map").read_text(encoding="utf-8", errors="replace"),
+                                    manifest["features"], objects, extra_publics(manifest), libs)
+    return {"data": data, "objects": objects, "compiler_sha256": ngpcraft.compiler_digest(info),
+            "tool_output": [{"tool": "ngpcraft", "returncode": 0, "output": output}], "link_audit": link_audit,
+            "library": {"choice": lib_kind, "files": [Path(l).name for l in libs]},
+            "toolchain": {"kind": "ngpcraft", "version": info["version"],
+                          "compile_seconds": report.get("compile_seconds"),
+                          "cached_modules": sum(1 for m in report["modules"] if m["cached"]),
+                          "modules": len(report["modules"])}}
+
+
+def _finish_rom(dest, manifest, linked):
+    """Header, save and debug checks, report: the same whatever toolchain linked."""
+    data, link_audit = linked["data"], linked["link_audit"]
     header = validate_rom(data)
     if header["entry"] != link_audit["public_symbols"]["_main"]["address"]:
         raise CompileError("cartridge entry does not match linked main")
     save = None
     if "save_state" in manifest["features"]:
-        # docs/M5_SAVE.md: the flash capacity gate on the sizes cc900 linked.
+        # docs/M5_SAVE.md: the flash capacity gate on the sizes the compiler linked.
         from .save_emit import STATE_UNITS, check_rom
         state_units = STATE_UNITS + (('audio',) if 'audio_save_state' in manifest['features'] else ())
         slots = manifest["save_slots"]      # emit.py: always written with save_state
@@ -414,11 +507,11 @@ def build_rom(export_dir, toolchain_root=None, lib=None):
                                f"(two 8 KiB blocks at 0x{limit:06X}, FlashMem.txt); the journal "
                                "would erase the game's own code")
     result = {"stage": "linked-rom", "complete_rom": True, "rom": "rom/game.ngc",
-              "header": header, "objects": compiled["objects"],
-              "compiler_sha256": compiled["compiler_sha256"], "tool_output": logs,
+              "header": header, "objects": linked["objects"],
+              "compiler_sha256": linked["compiler_sha256"], "tool_output": linked["tool_output"],
               "features": manifest["features"], "link_audit": link_audit, "console_validated": False,
-              "library": {"choice": lib_kind, "files": [Path(l).name for l in libs],
-                          "modules": link_audit["library_modules"]}}
+              "library": {**linked["library"], "modules": link_audit["library_modules"]},
+              "toolchain": linked["toolchain"]}
     if save is not None:
         result["save"] = save
     if "debug" in manifest["features"]:
