@@ -72,6 +72,7 @@ import {
 import { batch } from "react-redux";
 import { sortSubsetStringArray } from "shared/lib/helpers/array";
 import { MetaspriteTile, Variable } from "shared/lib/resources/types";
+import { actions as ngpcraftActions } from "store/features/ngpcraft/ngpcraftState";
 
 const generateLocalVariableInsertActions = (
   originalId: string,
@@ -1140,6 +1141,24 @@ const clipboardMiddleware: Middleware<Dispatch, RootState> =
             action.payload.x,
             action.payload.y,
           );
+          // NgpCraft: its settings of ngpcraft.json, kept under its id, come
+          // along (a scene of another project has none here).
+          const [added] = actions;
+          const resources = store.getState().ngpcraft?.extension?.resources as
+            | Record<string, Record<string, unknown>>
+            | undefined;
+          const settings = resources?.[scene.id];
+          if (entitiesActions.addScene.match(added) && settings) {
+            for (const [key, value] of Object.entries(settings)) {
+              actions.push(
+                ngpcraftActions.setResourceSetting({
+                  resourceId: added.payload.sceneId,
+                  key,
+                  value,
+                }),
+              );
+            }
+          }
           batch(() => {
             for (const action of actions) {
               store.dispatch(action);

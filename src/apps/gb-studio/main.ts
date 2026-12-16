@@ -64,6 +64,7 @@ import {
 import { chooseNativeSong, openInSoundCreator } from "lib/ngpcraft/nativeMusic";
 import { convertUge } from "lib/ngpcraft/convertUge";
 import { convertSfx } from "lib/ngpcraft/convertSfx";
+import { listFighters } from "lib/ngpcraft/fighters";
 import type { NgpcProjectExtension } from "shared/lib/ngpcraft/projectExtension";
 
 import switchLanguageDialog from "lib/electron/dialog/switchLanguageDialog";
@@ -1364,6 +1365,11 @@ ipcMain.handle("ngpcraft:estimate-budget", (_, sceneId: string) =>
 );
 ipcMain.handle("ngpcraft:sprite-palette-plan", (_, spriteId: string) =>
   readSpritePalettePlan(projectPath, spriteId),
+);
+
+// NgpCraft: fighter files of the project, for FIGHTING scenes.
+ipcMain.handle("ngpcraft:list-fighters", () =>
+  listFighters(Path.dirname(projectPath)),
 );
 
 // NgpCraft: Preferences > NgpCraft (tool paths and their check).

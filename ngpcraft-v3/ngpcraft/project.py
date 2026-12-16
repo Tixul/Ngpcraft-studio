@@ -52,7 +52,7 @@ RESOURCE_DIRS = ("project", "assets", "plugins")
 NGPC_PROJECT_KEYS = frozenset({"option_long_press", "actor_capacity", "frame_rate", "native_sfx", "vm_context_policy",
                                "projectile_capacity", "default_color", "engine_speedups"})
 FRAME_RATES = (60, 30)
-NGPC_RESOURCE_KEYS = frozenset({"second_background", "native_music", "ngpc_color", "ngpc_color_variants",
+NGPC_RESOURCE_KEYS = frozenset({"second_background", "fighting", "native_music", "ngpc_color", "ngpc_color_variants",
                                 "ngpc_backdrop"})
 from .second_background import is_rate as second_is_rate
 OPTION_LONG_PRESS = ("select", "start")
@@ -474,6 +474,14 @@ def _load_sidecar(root, ids, errors, files):
                 validate_binding(ext["native_music"], where + ".native_music", root)
             except ValueError as exc:
                 errors.append(str(exc))
+        if "fighting" in ext:
+            from .fighting import validate as validate_fighting
+            if rid in ids and files[ids[rid]]["_resourceType"] != "scene":
+                errors.append(f"{where}.fighting: extension belongs to a scene")    # kept, unused, when the scene has another type
+            try:
+                validate_fighting(ext["fighting"], where + ".fighting")
+            except ValueError as exc:
+                errors.append(str(exc))
         if "second_background" not in ext:
             continue
         where += ".second_background"
@@ -557,6 +565,10 @@ def write_project(project, out):
                 target = out / src.relative_to(project.root)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, target)
+        for name in extension.get("fighting", {}).get("fighters", ()):
+            if (project.root / name).is_file():
+                (out / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(project.root / name, out / name)
     for rel, data in project.files.items():
         _atomic_write(out / rel, encode_resource(data))
     _atomic_write(out / project.gbsproj, encode_resource(project.metadata))

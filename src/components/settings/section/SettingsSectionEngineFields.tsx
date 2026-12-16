@@ -211,8 +211,8 @@ const EngineFieldInput: FC<EngineFieldInputProps> = ({
           }
         }}
         placeholder={
-          typeof field.defaultValue === "string"
-            ? field.defaultValue
+          field.defaultValue !== undefined
+            ? String(field.defaultValue)
             : undefined
         }
         min={min}

@@ -39,6 +39,7 @@ class Unit:
 
 
 import json as _json
+from . import fighting as _fighting
 # GBVM platform.c file-scope variables stay public (probes read them by link address).
 _PLATFORM_DATA = tuple("_" + v for v in _json.loads((Path(__file__).with_name("runtime") / "platform_runtime.json")
                        .read_text(encoding="utf-8"))["public_variables"] if v != "plat_events")
@@ -164,6 +165,18 @@ UNITS += (
                      "(ngpcraft/runtime/pointnclick_runtime.json); bindings ngpcraft/scene_genres.py",),
          license="MIT; GBVM_LICENSE.txt",
          tests=("tests/test_genres.py",), backend="background"),
+    Unit("scene_fighting", ("_ngc_fighting_init", "_ngc_fighting_update", "_ngc_sprite_side"), feature="fighting",
+         dependencies=("scene_actors", "scene_input", "startup", "fight_data", *(_fighting.unit_name(m) for m in _fighting.MODULES)),
+         object="scene_actors.rel", provenance=("Original V3: ngpcraft/fighting.py",),
+         tests=("tests/test_fighting.py",), backend="background"),
+    Unit("fight_data", ("_fight_scenes", "_ngc_fighting_boot"), feature="fighting", object="fight_data.rel",
+         provenance=("Generated from the project's fighter files: ngpcraft/fighting.py",),
+         tests=("tests/test_fighting.py",), backend="background"),
+    *(Unit(_fighting.unit_name(m), _fighting.unit_symbols(m), feature="fighting", files=_fighting.unit_files(m),
+           provenance=("Original V3 versus engine, ngpcraft/runtime/fighting ; the Timer0 cuts of fight_scene.c adapted from "
+                       "MIT NgpCraft_base_template ngpc_raster_chain.c",),
+           license="MIT; runtime/NOTICE.txt; Copyright (c) 2026 NGPC Template NgpCraft Tixu",
+           tests=("tests/test_fighting.py",), backend="background") for m in _fighting.MODULES),
     Unit("scene_adventure", ("_ngc_adventure_boot", "_ngc_adventure_init", "_ngc_adventure_update")
          + tuple(v for v in _GENRE_DATA["adventure"] if v != "_adv_events"),
          feature="adventure", dependencies=("scene_actors", "scene_input"), object="scene_actors.rel",
@@ -331,6 +344,12 @@ UNITS += (
                      "bodies with sparse slot and bank-offset bindings in gbvm/platform_callbacks.py",),
          license="MIT; GBVM_LICENSE.txt; Copyright (c) 2020 Toxa",
          tests=("tests/test_adventure.py",), backend="gbvm"),
+    Unit("fighting_callbacks", ("_ngc_vm_fighting_reset", "_ngc_vm_fighting_event"), feature="fighting_callbacks",
+         dependencies=("gbvm_scene", "scene_fighting"), object="gbvm.rel",
+         provenance=("GBVM states/platform.c plat_callback_attach/detach/reset/execute at bd6f41c, the same bodies for the "
+                     "events of a fight (ngpcraft/fighting.py EVENTS); gbvm/platform_callbacks.py",),
+         license="MIT; GBVM_LICENSE.txt; Copyright (c) 2020 Toxa",
+         tests=("tests/test_fighting.py",), backend="gbvm"),
     Unit("camera_settings", ("_ngc_camera_settings",), dependencies=("scene_actors",), object="scene_actors.rel",
          provenance=("GBVM camera.c shared settings; existing scene load and selected camera instructions",),
          tests=("tests/test_scene_switch.py", "tests/test_camera_control.py"), backend="background"),
@@ -668,6 +687,15 @@ def emit_unit_files(units):
         startup = startup.replace('    __asm("di");\n', '    __asm("di");\n    ngc_parallax_n = 0u;\n')
         if startup.count("ngc_parallax_n = 0u;") != 1 or startup.count("ngc_parallax_vblank();") != 1:
             raise CompileError("startup.c: parallax anchors changed")
+        files["src/startup.c"] = startup
+    if "src/startup.c" in files and any(unit.name == "fight_scene" for unit in units):
+        startup = files["src/startup.c"]
+        startup = startup.replace('#include "game.h"', '#include "game.h"\nvoid ngc_fight_vblank(void);\n'
+                                  'extern unsigned char ngc_fight_on;')
+        startup = startup.replace('    ++ngc_frame;', '    ngc_fight_vblank();\n    ++ngc_frame;')
+        startup = startup.replace('    __asm("di");\n', '    __asm("di");\n    ngc_fight_on = 0u;   /* RAM is random at power on */\n')
+        if startup.count("ngc_fight_on = 0u;") != 1 or startup.count("ngc_fight_vblank();") != 1:
+            raise CompileError("startup.c: fighting anchors changed")
         files["src/startup.c"] = startup
     if "src/startup.c" in files and any(unit.name == "gbvm_text_shared" for unit in units):
         startup = files["src/startup.c"]

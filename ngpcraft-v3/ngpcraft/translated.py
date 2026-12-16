@@ -101,7 +101,8 @@ def runtime(project, target):
 def engine_fields(project, core):
     """compileData engineFields: GB Studio's engine.json fields then each engine
     plugin's (loadEngineSchema concatenates them; keyBy keeps the last)."""
-    fields = dict(core)
+    from .fighting import FIELDS
+    fields = {**core, **{field["key"]: field for field in FIELDS}}    # ours: the FIGHTING scene type
     for entry in getattr(project, "translated", {}).values():
         for field in entry["manifest"]["fields"]:
             fields[field["key"]] = field

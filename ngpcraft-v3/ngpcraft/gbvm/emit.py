@@ -493,9 +493,9 @@ def input_game_lines(topdown, inputs, text=False, timers=False, music=False):
 
 
 # Scene type states with state code (GBVM src/states/*.c), in dispatch order.
-SCENE_STATES = ("topdown", "platform", "shmup", "pointnclick", "adventure")
+SCENE_STATES = ("topdown", "platform", "shmup", "pointnclick", "adventure", "fighting")
 # States with engine fields set once at boot (script_engine_init): ngc_<state>_boot.
-BOOT_STATES = ("platform", "shmup", "adventure")
+BOOT_STATES = ("platform", "shmup", "adventure", "fighting")
 
 
 class SceneState(tuple):
@@ -536,12 +536,14 @@ def genre_state(project, scene, callbacks=False):
                       *([states_order(project)] if uses_anim_states(project, scene) else [])))
 
 
-def scene_state(project, scene, callbacks=False, adventure_callbacks=False):
+def scene_state(project, scene, callbacks=False, adventure_callbacks=False, fighting_callbacks=()):
     """The `topdown` tuple of a scene with state code, None otherwise."""
     if callbacks and scene["type"] != "PLATFORM":
         raise CompileError("platform state callbacks require a PLATFORM scene")
     if adventure_callbacks and scene["type"] != "ADVENTURE":
         raise CompileError("adventure state callbacks require an ADVENTURE scene")
+    if fighting_callbacks and scene["type"] != "FIGHTING":
+        raise CompileError("the scripts of a fight require a FIGHTING scene")
     if scene["type"] == "TOPDOWN":
         grid = engine_field(project, "topdown_grid")
         mask = validate_topdown(project, scene, grid, engine_field(project, "INPUT_TOPDOWN_INTERACT"))
@@ -551,7 +553,18 @@ def scene_state(project, scene, callbacks=False, adventure_callbacks=False):
         return platform_state(project, scene, callbacks)
     if scene["type"] in ("SHMUP", "POINTNCLICK", "ADVENTURE"):
         return genre_state(project, scene, adventure_callbacks)
+    if scene["type"] == "FIGHTING":         # its code is attached by scene_engine (ngpcraft/fighting.py)
+        state = SceneState("fighting", (None, None, option_long_press(project),
+                           lambda w, h, inter, trig, hit, view_h=152: []))
+        state.events = tuple(fighting_callbacks)
+        return state
     return None
+
+
+def fight_data(project, texts):
+    """src/fight_data.c of the game's FIGHTING scenes, with the project's engine fields."""
+    from ..fighting import FIELDS, merge_data
+    return merge_data(texts, {f["key"]: engine_field(project, f["key"]) for f in FIELDS})
 
 
 def state_of(topdown):
@@ -1409,7 +1422,7 @@ def text_sound_use(texts):
 
 def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scene_palettes=False, update_contexts=None, interaction_contexts=None, trigger_contexts=None, hit_contexts=None, scenes=False,
                 input_contexts=None, ui=None, heap_words=None, stack_words=None, tick_frames=1, platform_callbacks=(), callback_attach=False, callback_detach=False, callback_contexts=None,
-                adventure_callbacks=(), adventure_attach=False, adventure_detach=False, constant_pairs=0, timer_contexts=None, projectile_actors=None, save=None, thread_contexts=None,
+                adventure_callbacks=(), adventure_attach=False, adventure_detach=False, fighting_callbacks=(), fighting_natives=(False, False), constant_pairs=0, timer_contexts=None, projectile_actors=None, save=None, thread_contexts=None,
                 projectile_slots=False,
                 palette_maps=None, text_sound=(False, False), color_variants=None, system_natives=(), speedups=False,
                 custom_projectiles=None):
@@ -1493,7 +1506,7 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
         capacity = hit_contexts
     if capacity is None:
         capacity = input_contexts
-    if (platform_callbacks or adventure_callbacks) and capacity is None:
+    if (platform_callbacks or adventure_callbacks or fighting_callbacks) and capacity is None:
         capacity = callback_contexts
     if capacity is None:
         capacity = timer_contexts
@@ -1692,6 +1705,8 @@ void ngc_actors_scroll(short cx, short cy);
         c.append(callback_support(platform_callbacks, callback_attach, callback_detach))
     if adventure_callbacks:
         c.append(callback_support(adventure_callbacks, adventure_attach, adventure_detach, "adventure"))
+    if fighting_callbacks:
+        c.append(callback_support(fighting_callbacks, *fighting_natives, "fighting"))
     # NGPC clock and power off (ngpc_system.py): before the natives' dispatcher and the handlers.
     system_c = ngpc_system.source(handlers, system_natives)
     if system_c:
@@ -1756,6 +1771,8 @@ void ngc_actors_scroll(short cx, short cy);
             if callback_detach: c.append("    if (ptr == 4u) plat_callback_detach(THIS);")
             if adventure_attach: c.append("    if (ptr == 5u) adv_callback_attach(THIS);")
             if adventure_detach: c.append("    if (ptr == 6u) adv_callback_detach(THIS);")
+            if fighting_natives[0]: c.append("    if (ptr == 11u) fight_callback_attach(THIS);")
+            if fighting_natives[1]: c.append("    if (ptr == 12u) fight_callback_detach(THIS);")
             if color_variants is not None:
                 # native_variants.py: the variant tables and switch, before the dispatcher.
                 from ..native_variants import runtime_source
@@ -1857,6 +1874,8 @@ void ngc_actors_scroll(short cx, short cy);
         c.append(callback_bodies(platform_callbacks, callback_attach, callback_detach))
     if adventure_callbacks:
         c.append(callback_bodies(adventure_callbacks, adventure_attach, adventure_detach, "adventure"))
+    if fighting_callbacks:
+        c.append(callback_bodies(fighting_callbacks, *fighting_natives, "fighting"))
     if text:
         c.append(ui[1])
     if inputs:
@@ -2316,7 +2335,7 @@ def pause_state_game(game):
             indent = line[:len(line) - len(line.lstrip())]
             out.append(indent + "ngc_pause_state_update = 0u;  /* load_scene: pause_state_update = false */")
             loads += 1
-        m = re.fullmatch(r"(\s*)(if \(!ngc_vm_locked\(\)\) )?ngc_(topdown|platform|shmup|pointnclick|adventure)_update\(\);", line)
+        m = re.fullmatch(r"(\s*)(if \(!ngc_vm_locked\(\)\) )?ngc_(topdown|platform|shmup|pointnclick|adventure|fighting)_update\(\);", line)
         if m:
             call = f"if (!ngc_pause_state_update) ngc_{m[3]}_update();"
             line = m[1] + (f"{m[2]}{{ {call} }}" if m[2] else call)
@@ -2343,16 +2362,18 @@ def sprites_visible_game(game):
     """EVENT_SHOW_SPRITES / EVENT_HIDE_SPRITES: GBVM hide_sprites (FALSE at boot)
     gates each VBlank sprite copy. ngc_game_init is the boot, not a scene load."""
     out = []
+    fight = any("ngc_fighting_init();" in line for line in game)      # its bars are no sprites: they stay
+    hide = "{ ngc_sprites_hide_all(); ngc_fight_commit(); }" if fight else "ngc_sprites_hide_all();"
     for line in game:
         if line.strip() == "ngc_sprites_commit();":
-            line = line.replace("ngc_sprites_commit();", "if (ngc_sprites_hidden) ngc_sprites_hide_all(); else ngc_sprites_commit();")
+            line = line.replace("ngc_sprites_commit();", f"if (ngc_sprites_hidden) {hide} else ngc_sprites_commit();")
         out.append(line)
     text = "\n".join(out)
     init = "void ngc_game_init(void)\n{\n"
     if text.count(init) != 1 or "ngc_sprites_commit();" not in "\n".join(game):
         raise CompileError("sprite visibility: game.c anchors changed")
     text = text.replace(init, init + "    ngc_sprites_hidden = 0u;           /* interrupts.c: hide_sprites FALSE */\n")
-    head = "extern unsigned char ngc_sprites_hidden;\nvoid ngc_sprites_hide_all(void);\n"
+    head = "extern unsigned char ngc_sprites_hidden;\nvoid ngc_sprites_hide_all(void);\n" + ("void ngc_fight_commit(void);\n" if fight else "")
     return (head + text).split("\n")
 
 
@@ -2549,6 +2570,9 @@ def generate_project(project, inits, variables_lookup):
     adv_callbacks = callback_slots(text, "adventure")
     if adv_callbacks:
         capacity = (capacity if capacity is not None else context_capacity(scenes[start_id], [])) + 2 * len(adv_callbacks)
+    fight_callbacks = callback_slots(text, "fighting")
+    if fight_callbacks:
+        capacity = (capacity if capacity is not None else context_capacity(scenes[start_id], [])) + 2 * len(fight_callbacks)
     timers = timer_slots(text)
     if timers:
         capacity = (capacity if capacity is not None else context_capacity(scenes[start_id], [])) + 2 * len(timers)
@@ -2560,7 +2584,7 @@ def generate_project(project, inits, variables_lookup):
     if threads:
         capacity = (capacity if capacity is not None else context_capacity(scenes[start_id], [])) + 2 * threads
     contexts = capacity if active_updates else None
-    topdown = scene_state(project, resources[start_id], bool(callbacks), bool(adv_callbacks))
+    topdown = scene_state(project, resources[start_id], bool(callbacks), bool(adv_callbacks), fight_callbacks)
     # scriptBuilder._invoke declares b_<fn> as a dependency of the script.
     natives = sorted(n for n in NATIVES if f"b_{n}" in text)
     # _setConstMemInt8 and its siblings declare _<variable> as a dependency.
@@ -2616,6 +2640,8 @@ def generate_project(project, inits, variables_lookup):
                      camera_control=bool(set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}),
                      camera_properties=any(n in memory for n in CAMERA_PROPERTIES),
                      scroll_bounds=any(n in memory for n in SCROLL_BOUNDS))
+    if "src/fight_data.c" in engine_c:
+        engine_c["src/fight_data.c"] = fight_data(project, [engine_c["src/fight_data.c"]])
     second = not blocker and "second_background" in engine_report
     ui = None
     if prints:
@@ -2660,6 +2686,7 @@ def generate_project(project, inits, variables_lookup):
                                    input_contexts=capacity if inputs else None, ui=ui, heap_words=len(variables), platform_callbacks=callbacks, callback_contexts=capacity, callback_attach="b_plat_callback_attach" in text, callback_detach="b_plat_callback_detach" in text,
                                    adventure_callbacks=adv_callbacks, adventure_attach=callback_natives(text, "adventure")[0],
                                    adventure_detach=callback_natives(text, "adventure")[1],
+                                   fighting_callbacks=fight_callbacks, fighting_natives=callback_natives(text, "fighting"),
                                    stack_words=stacks["words_per_context"], tick_frames=tick_frames, constant_pairs=constant_rpn_pairs(texts, model, rpn), text_sound=text_sound_use(texts),
                                    timer_contexts=capacity if timers else None,
                                    thread_contexts=capacity if threads else None,
@@ -2740,6 +2767,8 @@ def generate_project(project, inits, variables_lookup):
         features.append("platform_callbacks")
     if callback_slots(text, "adventure"):
         features.append("adventure_callbacks")
+    if fight_callbacks:
+        features.append("fighting_callbacks")
     if "camera_shake_frames" in natives:
         features.append("camera_shake")
     if set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}:
@@ -2993,6 +3022,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
     all_callbacks = callback_slots(text)
     all_adv_callbacks = callback_slots(text, "adventure")
     adventure_attach, adventure_detach = callback_natives(text, "adventure")
+    all_fight_callbacks, fight_natives = callback_slots(text, "fighting"), callback_natives(text, "fighting")
+    fight_scenes = []      # src/fight_data.c of each FIGHTING scene (fighting.merge_data)
     callback_attach = "b_plat_callback_attach" in text
     callback_detach = "b_plat_callback_detach" in text
     variants_used = "b_ngc_bg_variant" in text      # native_variants.py, VM_CALL_NATIVE
@@ -3056,6 +3087,10 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         if scene_adv_callbacks:
             if scene["type"] != "ADVENTURE": raise CompileError("adventure state callbacks require an ADVENTURE scene")
             capacity = (capacity if capacity is not None else context_capacity(inits_by_id[sid], [])) + 2 * len(scene_adv_callbacks)
+        scene_fight_callbacks = callback_slots(scene_text, "fighting")
+        if scene_fight_callbacks:
+            if scene["type"] != "FIGHTING": raise CompileError("the scripts of a fight require a FIGHTING scene")
+            capacity = (capacity if capacity is not None else context_capacity(inits_by_id[sid], [])) + 2 * len(scene_fight_callbacks)
         hit_data = None
         if a_hit:
             capacity += collision_capacity(a_hit, {res["id"]: res for _, res in project.by_type["script"]},
@@ -3072,7 +3107,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
             capacity += projectiles[3]
             projectile_actors = max(projectile_actors or 0, len(projectiles[1]))
         topdown = scene_state(project, scene, bool(all_callbacks) and scene["type"] == "PLATFORM",
-                              bool(all_adv_callbacks) and scene["type"] == "ADVENTURE")
+                              bool(all_adv_callbacks) and scene["type"] == "ADVENTURE", scene_fight_callbacks)
         if state_of(topdown) in BOOT_STATES:
             boot_scenes.setdefault(state_of(topdown), k)
         moves = move_features(scene_text, model)
@@ -3118,6 +3153,9 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         variant_maps.append(report.get("color_variants"))
         if "src/scene_input.c" in files:
             input_c = files.pop("src/scene_input.c")
+        if "src/fight_data.c" in files:
+            files["src/scene_actors.c"] = files["src/scene_actors.c"].replace("ngc_fight_load(0u)", f"ngc_fight_load({len(fight_scenes)}u)")
+            fight_scenes.append(files.pop("src/fight_data.c"))
         init = addresses[compiled[sid][0]]
         report = {"index": k, "id": sid, "init_address": init.address, **({"init_bank": init.bank} if banked() else {}),
                   "movement": None if moves is None else list(moves), **report}
@@ -3175,6 +3213,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                                    if text else None, heap_words=len(variables), platform_callbacks=all_callbacks, callback_contexts=capacity, callback_attach=callback_attach, callback_detach=callback_detach,
                                    adventure_callbacks=all_adv_callbacks, adventure_attach=adventure_attach,
                                    adventure_detach=adventure_detach,
+                                   fighting_callbacks=all_fight_callbacks, fighting_natives=fight_natives,
                                    stack_words=stacks["words_per_context"], tick_frames=tick_frames, constant_pairs=constant_rpn_pairs(texts, model, rpn), text_sound=text_sound_use(texts),
                                    projectile_actors=projectile_actors, save=(save, loads) if save else None,
                                    projectile_slots=projectile_slots,
@@ -3192,6 +3231,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         input_c = input_source(option_long_press(project))
     if input_c is not None:
         engine_c["src/scene_input.c"] = input_c
+    if fight_scenes:
+        engine_c["src/fight_data.c"] = fight_data(project, fight_scenes)
     features = (["gbvm"] + (["frame_rate_30"] if tick_frames == 2 else []) + FEATURES +
                 ["gbvm_scene", "scene_changes"] + (["fades"] if fades else []) + (["scene_stack"] if stack else []))
     if uses_palette_patch(engine_c):
@@ -3208,6 +3249,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         features.append("platform_callbacks")
     if all_adv_callbacks:
         features.append("adventure_callbacks")
+    if all_fight_callbacks:
+        features.append("fighting_callbacks")
     if "camera_shake_frames" in natives:
         features.append("camera_shake")
     if set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}:
@@ -3285,6 +3328,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
             "unsigned short ngc_vm_exception(void);", "void ngc_palette_show(void);",
             "void ngc_scene_keep(unsigned char step);", "extern unsigned char ngc_scene;",
             *(["void ngc_scene_keep_boot(void);"] if used["hits"] else []),
+            *(["void ngc_fight_stop(void);"] if fight_scenes else []),
             "void ngc_vm_frame_end(void);",
             *(["unsigned char ngc_palette_hidden(void);"] if fades and not second else []),
             *(["void ngc_scene_stack_reset(void);"] if stack else []),
@@ -3301,6 +3345,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
              " * activate_persistent_actors, actors_update, actors_render. keep: a scene",
              " * change (the player and what GBVM keeps stay; core_run starts with none). */",
              "static void ngc_scene_load(unsigned char k, unsigned char keep)", "{",
+             *(["    ngc_fight_stop();"] if fight_scenes else []),
              "    if (keep) ngc_scene_keep(0u);", "    ngc_scene = k;",
              "    ngc_sprites_load();", "    ngc_actors_load();",
              *(["    ngc_ui_scene_load(k);             /* load_scene: ui_load_tiles, UI palettes */"]
@@ -3326,6 +3371,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                 " * screen stays faded out (fade_in = FALSE): the script that saved fades in",
                 " * on its On Load path. */",
                 "static void ngc_scene_resume(void)", "{", "    unsigned char k = ngc_scene;",
+                *(["    ngc_fight_stop();"] if fight_scenes else []),
                 "    ngc_sprites_load();", "    ngc_actors_resume();",
                 *(["    ngc_ui_scene_load(k);"] if text else []),
                 *[f"    ngc_{s}_init();" for s in SCENE_STATES if used[s]],

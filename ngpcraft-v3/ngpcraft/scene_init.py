@@ -135,7 +135,7 @@ class _Builder:
                       **{command: {"waitUntilAfterInitFade": e["waitUntilAfterInitFade"],
                                    "allowChildrenBeforeInitFade": e["allowChildrenBeforeInitFade"]}
                          for command, e in project.plugin_events.items()}}
-        self.scene_types = model["sceneTypes"]
+        self.scene_types = [*model["sceneTypes"], "FIGHTING"]   # ours: ngpcraft/fighting.py
         self.errors = []
         self.path_of = {data["id"]: rel for rel, data in project.files.items() if isinstance(data.get("id"), str)}
         self.prefabs = {p["id"]: p for _, p in project.by_type["actorPrefab"]}

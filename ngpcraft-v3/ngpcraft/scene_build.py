@@ -54,6 +54,7 @@ class EngineScene:
     # sprite_recycle.py: (palettes, K2GE slot of each) when native sprite palettes
     # share slots; None otherwise.
     sprite_recycle: object = None
+    fighting: object = None  # fighting.CompiledFight of a FIGHTING scene
 
 
 def tile_to_subpx(x):
@@ -184,6 +185,13 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
     if not logo and player_sheet not in loaded:
         raise CompileError(f"{where}: player sprite sheet {player_sheet!r} unknown "
                            "(GB Studio would use the first sheet silently)")
+    fight = None
+    if scene["type"] == "FIGHTING":
+        from .fighting import compile_fight
+        if projectiles or sprite_switches or emotes or replace_ops:
+            raise CompileError(f"{where}: sprite changes, emotes, projectile events and tile replacement are not "
+                               "delivered in a FIGHTING scene (the fighter files carry their projectiles)")
+        fight = compile_fight(project, scene)
     builder = _Builder(project, load_model())
     actors = []
     for actor in scene["actors"]:
@@ -258,7 +266,13 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
         else:
             x, y = entry["x"] >> 5, entry["y"] >> 5
             places[entry["sheet"]].append((x + box[0], x + box[1], y + box[2], y + box[3]))
-    sheets, native_palettes, sprite_recycle = place_native_palettes(
+    if fight is not None:
+        # the sheets of the list, with their own palette numbers: fight_scene.c loads the colours of the two chosen
+        sheets, sheet_ids = fight.sheets, tuple(fight.names)
+        boxes.update({name: boxes[player_sheet] for name in fight.names})
+        places = [[] for _ in sheet_ids]
+        everywhere = set(range(len(sheet_ids)))
+    sheets, native_palettes, sprite_recycle = (sheets, (), None) if fight is not None else place_native_palettes(
         sheets, where, frozenset(sprite_palette_slots) | ({7} if emotes else frozenset()),
         places=tuple(None if n in everywhere else tuple(p) for n, p in enumerate(places)),
         why_moving=moved_why if moved_actors is None else None)
@@ -306,11 +320,17 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
                 where + ".second_background")
         # The sprites take all their tiles, or less with the sheets one actor shows
         # streamed (scene_sprites.stream_plan): all of them first, streaming only if needed.
-        sprite_count = sprite_tile_count(sheets + emote_sheets)
+        if fight is not None:
+            from .scene_sprites import sheet_window
+            sprite_count = 2 * max(sheet_window(s) for s in fight.sheets) + fight.tiles()
+        else:
+            sprite_count = sprite_tile_count(sheets + emote_sheets)
         try:
             allocation = compile_second_background(source, front_source, sprite_tiles=min(sprite_count, 511),
                                                    where=where + ".second_background", main=background)
         except CompileError:
+            if fight is not None:
+                raise
             single = single_instance_sheets(
                 [e["sheet"] for e in engine], {sheet_ids.index(s) for _, s in sprite_switches}
                 | ({sheet_ids.index(s) for s in compiled_projectiles.sheet_ids if s in sheet_ids}
@@ -338,7 +358,7 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
                        tuple((index, sheet_ids.index(s), boxes[s]) for index, s in sprite_switches),
                        emote_frames, emote_sheets, origins, compiled_projectiles, projectile_capacity,
                        replace_plan, logo, palette_entries, compile_parallax(scene), variants,
-                       sprite_recycle)
+                       sprite_recycle, fight)
 
 
 def _color_variants(project, scene, source, background, second, where):

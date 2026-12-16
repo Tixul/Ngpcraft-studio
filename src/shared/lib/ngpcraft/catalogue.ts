@@ -33,6 +33,12 @@ export const NGPC_EVENTS: ReadonlySet<string> = new Set([
   "EVENT_NGPC_IF_LANGUAGE",
   "EVENT_NGPC_BATTERY_GET",
   "EVENT_NGPC_SHUTDOWN",
+  // FIGHTING scenes (ngpcraft-v3/ngpcraft/fighting.py)
+  "EVENT_NGPC_FIGHT_SCRIPT",
+  "EVENT_NGPC_FIGHT_SCRIPT_REMOVE",
+  "EVENT_NGPC_FIGHT_READ",
+  "EVENT_NGPC_FIGHT_SET",
+  "EVENT_NGPC_FIGHT_END_ROUND",
 ]);
 
 export const ngpcEventDelivery = (

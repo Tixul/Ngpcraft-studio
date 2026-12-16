@@ -2,9 +2,12 @@ import "jest-extended";
 import middleware from "../../../../src/store/features/clipboard/clipboardMiddleware";
 import actions from "../../../../src/store/features/clipboard/clipboardActions";
 import { RootState } from "store/storeTypes";
-import { dummyActorNormalized } from "../../../dummydata";
+import { dummyActorNormalized, dummySceneNormalized } from "../../../dummydata";
 import { MiddlewareAPI, Dispatch, UnknownAction } from "@reduxjs/toolkit";
-import { ClipboardTypeActors } from "../../../../src/store/features/clipboard/clipboardTypes";
+import {
+  ClipboardTypeActors,
+  ClipboardTypeScenes,
+} from "../../../../src/store/features/clipboard/clipboardTypes";
 import API from "../../../__mocks__/apiMock";
 
 jest.mock("../../../__mocks__/apiMock");
@@ -145,4 +148,66 @@ test("Should include referenced variables when copying actor", async () => {
       "utf8",
     ),
   );
+});
+
+test("Should copy the ngpcraft.json settings of a pasted scene to its new id", async () => {
+  const none = { entities: {}, ids: [] };
+  const scene = { ...dummySceneNormalized, id: "fight" };
+  mockedClipboard.readBuffer.mockImplementation(async (format: string) =>
+    Buffer.from(
+      format === ClipboardTypeScenes
+        ? JSON.stringify({
+            scenes: [scene],
+            actors: [],
+            triggers: [],
+            customEvents: [],
+            variables: [],
+            scriptEvents: [],
+            actorPrefabs: [],
+            triggerPrefabs: [],
+          })
+        : "",
+      "utf8",
+    ),
+  );
+  const fighting = { fighters: ["fighters/kai.json"] };
+  const store = {
+    getState: () => ({
+      project: {
+        present: {
+          entities: {
+            customEvents: none,
+            actorPrefabs: none,
+            triggerPrefabs: none,
+            scriptEvents: none,
+          },
+        },
+      },
+      scriptEventDefs: { lookup: {} },
+      ngpcraft: {
+        extension: {
+          schema: "ngpcraft-project/1",
+          resources: { fight: { fighting }, other: { fighting: null } },
+        },
+      },
+    }),
+    dispatch: jest.fn(),
+  } as unknown as MiddlewareAPI<Dispatch<UnknownAction>, RootState>;
+
+  await middleware(store)(jest.fn())(actions.pasteSceneAt({ x: 10, y: 20 }));
+
+  const sent = (store.dispatch as jest.Mock).mock.calls.map(([a]) => a);
+  const added = sent.find((a) => a.type === "entities/addScene");
+  expect(added.payload.sceneId).not.toEqual("fight");
+  expect(
+    sent.filter((a) => a.type === "ngpcraft/setResourceSetting"),
+  ).toMatchObject([
+    {
+      payload: {
+        resourceId: added.payload.sceneId,
+        key: "fighting",
+        value: fighting,
+      },
+    },
+  ]);
 });

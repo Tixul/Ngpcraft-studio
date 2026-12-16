@@ -1,0 +1,128 @@
+{
+  "schema": "ngpcraft-project/1",
+  "ngpc": {
+    "default_color": "native"
+  },
+  "resources": {
+    "627b5b0d-1605-5b80-bcb5-cb133061e8cf": {
+      "native_music": {
+        "format": "held-score",
+        "score": "native-audio/Rulz_Intro/held-score.json",
+        "bank": "native-audio/Rulz_Intro/bank.json"
+      }
+    },
+    "26570a53-0e57-57c2-9feb-ae7293f0183c": {
+      "native_music": {
+        "format": "held-score",
+        "score": "native-audio/Rulz_FastPaceSpeedRace/held-score.json",
+        "bank": "native-audio/Rulz_FastPaceSpeedRace/bank.json"
+      }
+    },
+    "2414bd4b-b4c0-5575-9673-60072b294d37": {
+      "ngpc_backdrop": "ffbb66"
+    },
+    "88354c29-863d-51ac-be66-d76f9bda370a": {
+      "second_background": {
+        "background_id": "b069d999-775a-536a-869f-00a6498e0c52",
+        "scroll_x": "fixed",
+        "scroll_y": "fixed"
+      },
+      "fighting": {
+        "fighters": [
+          "fighters/kai.json",
+          "fighters/nox.json"
+        ],
+        "messages": "98b8ed85-2fd7-5175-a9c0-8f2f6285df72",
+        "hud": {
+          "energy": [
+            {
+              "x": 3,
+              "y": 1,
+              "w": 6,
+              "anchor": "right",
+              "full": "ffff00",
+              "empty": "000000"
+            },
+            {
+              "x": 11,
+              "y": 1,
+              "w": 6,
+              "anchor": "left",
+              "full": "ffff00",
+              "empty": "000000"
+            }
+          ],
+          "gauge": [
+            {
+              "x": 1,
+              "y": 18,
+              "w": 5,
+              "anchor": "right",
+              "full": "00ffff",
+              "empty": "000000"
+            },
+            {
+              "x": 14,
+              "y": 18,
+              "w": 5,
+              "anchor": "left",
+              "full": "00ffff",
+              "empty": "000000"
+            }
+          ],
+          "time": {
+            "x": 9,
+            "y": 1,
+            "color": "00ffff"
+          },
+          "level": [
+            {
+              "x": 7,
+              "y": 18,
+              "color": "00ffff"
+            },
+            {
+              "x": 12,
+              "y": 18,
+              "color": "00ffff"
+            }
+          ],
+          "marks": [
+            {
+              "x": 3,
+              "y": 2,
+              "color": "ffff00"
+            },
+            {
+              "x": 16,
+              "y": 2,
+              "color": "ffff00"
+            }
+          ],
+          "names": [
+            {
+              "x": 2,
+              "y": 0,
+              "color": "ffbb00"
+            },
+            {
+              "x": 12,
+              "y": 0,
+              "color": "ffbb00"
+            }
+          ],
+          "portraits": [
+            {
+              "x": 0,
+              "y": 0
+            },
+            {
+              "x": 18,
+              "y": 0
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,220 @@
+{
+  "_resourceType": "scene",
+  "id": "e9df0a0f-be5d-5e84-898a-f0d5ad49b4e7",
+  "_index": 3,
+  "type": "TOPDOWN",
+  "name": "Result",
+  "symbol": "scene_result",
+  "x": 1400,
+  "y": 150,
+  "width": 20,
+  "height": 19,
+  "backgroundId": "3aa9ddbd-5afd-5d3c-be53-42cfbfc0d73f",
+  "tilesetId": "",
+  "colorModeOverride": "none",
+  "paletteIds": [],
+  "spritePaletteIds": [],
+  "autoFadeSpeed": 1,
+  "script": [
+    {
+      "id": "6cb9ef91-6a55-581f-9602-ec36ae8c2d60",
+      "command": "EVENT_HIDE_SPRITES",
+      "args": {}
+    },
+    {
+      "id": "2f66fe44-88a0-5160-978b-67abbdeb9a39",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "4"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 1
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "2368b67b-cf7a-59cc-83c8-b56940924377",
+            "command": "EVENT_TEXT",
+            "args": {
+              "text": [
+                "Player 1 wins!"
+              ],
+              "avatarId": ""
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "59e59b07-a232-5409-994f-e48063629714",
+            "command": "EVENT_IF",
+            "args": {
+              "condition": {
+                "type": "eq",
+                "valueA": {
+                  "type": "variable",
+                  "value": "4"
+                },
+                "valueB": {
+                  "type": "number",
+                  "value": 2
+                }
+              },
+              "__collapseElse": false
+            },
+            "children": {
+              "true": [
+                {
+                  "id": "ed2113fc-0ea3-5c70-88bd-8f6407edcff0",
+                  "command": "EVENT_TEXT",
+                  "args": {
+                    "text": [
+                      "Player 2 wins!"
+                    ],
+                    "avatarId": ""
+                  }
+                }
+              ],
+              "false": [
+                {
+                  "id": "504951ad-e41e-5c09-9d8a-dd5c9ce95d9c",
+                  "command": "EVENT_TEXT",
+                  "args": {
+                    "text": [
+                      "Draw game."
+                    ],
+                    "avatarId": ""
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c11696a6-b19b-5914-b483-5bab28ae2fb2",
+      "command": "EVENT_MENU",
+      "args": {
+        "variable": "5",
+        "items": 3,
+        "cancelOnLastOption": false,
+        "cancelOnB": false,
+        "layout": "dialogue",
+        "option1": "Rematch",
+        "option2": "Other fighters",
+        "option3": "Title"
+      }
+    },
+    {
+      "id": "198d5b5d-d231-5da1-988a-8b953ece5d9a",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "5"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 1
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "ffc27ae2-fc61-5507-8709-b988bada6d8c",
+            "command": "EVENT_SWITCH_SCENE",
+            "args": {
+              "sceneId": "88354c29-863d-51ac-be66-d76f9bda370a",
+              "x": {
+                "type": "number",
+                "value": 0
+              },
+              "y": {
+                "type": "number",
+                "value": 0
+              },
+              "direction": "",
+              "fadeSpeed": 2
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "69cb69e9-c039-5eb3-a151-733920afa61b",
+            "command": "EVENT_IF",
+            "args": {
+              "condition": {
+                "type": "eq",
+                "valueA": {
+                  "type": "variable",
+                  "value": "5"
+                },
+                "valueB": {
+                  "type": "number",
+                  "value": 2
+                }
+              },
+              "__collapseElse": false
+            },
+            "children": {
+              "true": [
+                {
+                  "id": "75aee2a7-e98d-5150-9ced-3fabf3377340",
+                  "command": "EVENT_SWITCH_SCENE",
+                  "args": {
+                    "sceneId": "a861d304-9b66-554c-81d2-ba7281a387b5",
+                    "x": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "y": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "direction": "",
+                    "fadeSpeed": 2
+                  }
+                }
+              ],
+              "false": [
+                {
+                  "id": "884a087d-23d3-56b6-9ce5-0f855d93f247",
+                  "command": "EVENT_SWITCH_SCENE",
+                  "args": {
+                    "sceneId": "6c573fca-c39e-5b33-8dad-cd5b13f58566",
+                    "x": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "y": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "direction": "",
+                    "fadeSpeed": 2
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "playerHit1Script": [],
+  "playerHit2Script": [],
+  "playerHit3Script": [],
+  "collisions": ""
+}

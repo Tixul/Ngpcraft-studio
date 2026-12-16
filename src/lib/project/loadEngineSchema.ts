@@ -20,6 +20,7 @@ const defaultSceneTypes: SceneTypeSchema[] = [
   { key: "SHMUP", label: "GAMETYPE_SHMUP" },
   { key: "POINTNCLICK", label: "GAMETYPE_POINT_N_CLICK" },
   { key: "LOGO", label: "GAMETYPE_LOGO" },
+  { key: "FIGHTING", label: "GAMETYPE_FIGHTING" },
 ];
 
 export const mergeSceneTypes = (

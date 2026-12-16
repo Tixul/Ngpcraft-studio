@@ -1,0 +1,254 @@
+{
+  "_resourceType": "scene",
+  "id": "a861d304-9b66-554c-81d2-ba7281a387b5",
+  "_index": 1,
+  "type": "TOPDOWN",
+  "name": "Choice",
+  "symbol": "scene_choice",
+  "x": 600,
+  "y": 150,
+  "width": 20,
+  "height": 19,
+  "backgroundId": "3aa9ddbd-5afd-5d3c-be53-42cfbfc0d73f",
+  "tilesetId": "",
+  "colorModeOverride": "none",
+  "paletteIds": [],
+  "spritePaletteIds": [],
+  "autoFadeSpeed": 1,
+  "script": [
+    {
+      "id": "d8946024-eba4-5344-ba23-e614a229d49b",
+      "command": "EVENT_HIDE_SPRITES",
+      "args": {}
+    },
+    {
+      "id": "7268aea9-6266-5565-a4bc-7ed21d8fb79a",
+      "command": "EVENT_MENU",
+      "args": {
+        "variable": "1",
+        "items": 3,
+        "cancelOnLastOption": false,
+        "cancelOnB": false,
+        "layout": "dialogue",
+        "option1": "Kai",
+        "option2": "Nox",
+        "option3": "Random"
+      }
+    },
+    {
+      "id": "adbb177c-1960-5044-b798-2dd6888361a0",
+      "command": "EVENT_MENU",
+      "args": {
+        "variable": "2",
+        "items": 3,
+        "cancelOnLastOption": false,
+        "cancelOnB": false,
+        "layout": "dialogue",
+        "option1": "against Kai",
+        "option2": "against Nox",
+        "option3": "against random"
+      }
+    },
+    {
+      "id": "84acfd1a-78aa-50ae-98b7-b6ee309ffa2f",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "0"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 3
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "2d0c13f4-ef61-5931-83cc-df7d5030b0fc",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_level2",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "496b87f7-4e12-55cf-950d-d30ad3bc027d",
+            "command": "EVENT_MENU",
+            "args": {
+              "variable": "3",
+              "items": 3,
+              "cancelOnLastOption": false,
+              "cancelOnB": false,
+              "layout": "dialogue",
+              "option1": "Easy",
+              "option2": "Normal",
+              "option3": "Hard"
+            }
+          },
+          {
+            "id": "08c89465-d75e-58f2-8845-928ba591977d",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_level2",
+              "value": {
+                "type": "sub",
+                "valueA": {
+                  "type": "mul",
+                  "valueA": {
+                    "type": "variable",
+                    "value": "3"
+                  },
+                  "valueB": {
+                    "type": "number",
+                    "value": 3
+                  }
+                },
+                "valueB": {
+                  "type": "number",
+                  "value": 1
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "954c4a00-785d-5773-83d9-92c40bdfbfe7",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "1"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 3
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "7ee764eb-8816-587b-a3b8-67de24a9785d",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_player1",
+              "value": {
+                "type": "number",
+                "value": 255
+              }
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "5921be49-1a62-587a-9b27-99cc07a004ab",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_player1",
+              "value": {
+                "type": "sub",
+                "valueA": {
+                  "type": "variable",
+                  "value": "1"
+                },
+                "valueB": {
+                  "type": "number",
+                  "value": 1
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "1a07b4a4-5fa3-5509-a310-3ddb4c6284e3",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "2"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 3
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "5f32448b-b9e9-5d37-a646-71ce25c375c5",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_player2",
+              "value": {
+                "type": "number",
+                "value": 255
+              }
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "8b1e7d8e-d1d6-5f7f-b37f-de0cc917d179",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_player2",
+              "value": {
+                "type": "sub",
+                "valueA": {
+                  "type": "variable",
+                  "value": "2"
+                },
+                "valueB": {
+                  "type": "number",
+                  "value": 1
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "3f2f5cb6-5d58-5aa6-8686-8e17589aedc1",
+      "command": "EVENT_SWITCH_SCENE",
+      "args": {
+        "sceneId": "88354c29-863d-51ac-be66-d76f9bda370a",
+        "x": {
+          "type": "number",
+          "value": 0
+        },
+        "y": {
+          "type": "number",
+          "value": 0
+        },
+        "direction": "",
+        "fadeSpeed": 2
+      }
+    }
+  ],
+  "playerHit1Script": [],
+  "playerHit2Script": [],
+  "playerHit3Script": [],
+  "collisions": ""
+}

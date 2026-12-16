@@ -37,6 +37,8 @@ import { NoteField } from "ui/form/NoteField";
 import { SceneTypeSelect } from "components/forms/SceneTypeSelect";
 import { BackgroundSelectButton } from "components/forms/BackgroundSelectButton";
 import { NgpcSecondBackground } from "components/ngpcraft/NgpcSecondBackground";
+import { NgpcFighting } from "components/ngpcraft/NgpcFighting";
+import { NGPC_FIGHTING_TYPE } from "shared/lib/ngpcraft/fighting";
 import { assetURL } from "shared/lib/helpers/assets";
 import { NgpcColorLossWarning } from "components/ngpcraft/NgpcColorLossWarning";
 import { PaletteSelectButton } from "components/forms/PaletteSelectButton";
@@ -1123,6 +1125,9 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                         }
                       />
                     )}
+                    {scene.type === NGPC_FIGHTING_TYPE && (
+                      <NgpcFighting sceneId={scene.id} />
+                    )}
 
                     {/* <FormDivider /> */}
                   </FormContainer>
@@ -1439,7 +1444,7 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                     <NgpcSceneBudget sceneId={scene.id} />
                   </FormRow>
                 </SidebarColumn>
-                {scene.type !== "LOGO" && (
+                {scene.type !== "LOGO" && scene.type !== NGPC_FIGHTING_TYPE && (
                   <>
                     <SidebarColumn>
                       <FormRow>

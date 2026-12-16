@@ -1,0 +1,225 @@
+{
+  "_resourceType": "scene",
+  "id": "6c573fca-c39e-5b33-8dad-cd5b13f58566",
+  "_index": 0,
+  "type": "TOPDOWN",
+  "name": "Title",
+  "symbol": "scene_title",
+  "x": 200,
+  "y": 150,
+  "width": 20,
+  "height": 19,
+  "backgroundId": "5ffa89e5-8211-569c-ad32-a3b9e766527c",
+  "tilesetId": "",
+  "colorModeOverride": "none",
+  "paletteIds": [],
+  "spritePaletteIds": [],
+  "autoFadeSpeed": 1,
+  "script": [
+    {
+      "id": "62fedb9f-954e-5aa9-ab90-994b0570a92d",
+      "command": "EVENT_HIDE_SPRITES",
+      "args": {}
+    },
+    {
+      "id": "8a6788eb-93ce-5646-a5d1-017f6e06b218",
+      "command": "EVENT_MUSIC_PLAY",
+      "args": {
+        "musicId": "627b5b0d-1605-5b80-bcb5-cb133061e8cf"
+      }
+    },
+    {
+      "id": "979f5129-babb-51ea-b21d-c6bf4ba8e865",
+      "command": "EVENT_MENU",
+      "args": {
+        "variable": "0",
+        "items": 3,
+        "cancelOnLastOption": false,
+        "cancelOnB": false,
+        "layout": "dialogue",
+        "option1": "Play",
+        "option2": "Watch",
+        "option3": "Training"
+      }
+    },
+    {
+      "id": "7f54c791-3c95-5f85-949a-0e7f1cfd36cd",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "0"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 2
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "1a111245-9d17-5536-8900-6b61ced1186c",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_level1",
+              "value": {
+                "type": "number",
+                "value": 4
+              }
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "360f6a7b-fd48-5a0a-a358-ea6e478a2713",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_level1",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c923c810-f9b3-535b-902d-17ce85d07d40",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "0"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 3
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "eb1e952b-1bdd-526c-ac95-070e3cc8a169",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_refill",
+              "value": {
+                "type": "number",
+                "value": 1
+              }
+            }
+          },
+          {
+            "id": "c06abe2b-bec4-54c8-8b87-aef95b5f6370",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_super",
+              "value": {
+                "type": "number",
+                "value": 1
+              }
+            }
+          },
+          {
+            "id": "fba313c6-3925-51ba-a5a9-8b7fc75f835e",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_no_ko",
+              "value": {
+                "type": "number",
+                "value": 1
+              }
+            }
+          },
+          {
+            "id": "42328d2d-a0fb-52c4-8f52-2728834a61a5",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_time",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "false": [
+          {
+            "id": "ce1d90c2-ccbe-5366-843b-a6d417ffad55",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_refill",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          },
+          {
+            "id": "eef1040f-3ec4-59c3-a279-822ddb1df8ee",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_super",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          },
+          {
+            "id": "7b37fd0d-7561-5881-8f26-2f93dfc6f7b8",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_no_ko",
+              "value": {
+                "type": "number",
+                "value": 0
+              }
+            }
+          },
+          {
+            "id": "e230d63e-6ed2-58e3-8699-9929478c071d",
+            "command": "EVENT_ENGINE_FIELD_SET",
+            "args": {
+              "engineFieldKey": "fight_time",
+              "value": {
+                "type": "number",
+                "value": 60
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cb0170f6-3c47-55e6-9c4e-849251b172c6",
+      "command": "EVENT_SWITCH_SCENE",
+      "args": {
+        "sceneId": "a861d304-9b66-554c-81d2-ba7281a387b5",
+        "x": {
+          "type": "number",
+          "value": 0
+        },
+        "y": {
+          "type": "number",
+          "value": 0
+        },
+        "direction": "",
+        "fadeSpeed": 2
+      }
+    }
+  ],
+  "playerHit1Script": [],
+  "playerHit2Script": [],
+  "playerHit3Script": [],
+  "collisions": ""
+}

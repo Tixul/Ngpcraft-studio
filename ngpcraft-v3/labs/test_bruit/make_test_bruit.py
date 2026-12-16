@@ -6,10 +6,11 @@ Partie 3 (3 bips) : la batterie de Redline seule.
 Vitesse par défaut : 8 images par ligne (64 lignes = 8,5 s par partie).
 """
 import json
+import os
 import sys
 from pathlib import Path
 
-COMPO = Path(r"C:\Users\wilfr\Desktop\NGPC_RAG\04_MY_PROJECTS\Doc de dev\recherche_bgm\data\compo")
+COMPO = Path(os.environ.get("NGPC_RAG", Path.home() / "Desktop" / "NGPC_RAG")) / "04_MY_PROJECTS" / "Doc de dev" / "recherche_bgm" / "data" / "compo"
 OFF = {"a": 255, "i": 0, "n": 255}
 
 

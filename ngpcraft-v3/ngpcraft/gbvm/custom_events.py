@@ -315,7 +315,7 @@ def compile_sub_script(b, kind, script, input_symbol, extra, sources):
 
 # Events whose child script runs in a new context: the key of that script.
 SUB_SCRIPTS = {"EVENT_SET_INPUT_SCRIPT": "true", "EVENT_SET_TIMER_SCRIPT": "script",
-               "EVENT_SET_PLATFORMER_CALLBACK_SCRIPT": "script", "EVENT_THREAD_START": "true"}
+               "EVENT_SET_PLATFORMER_CALLBACK_SCRIPT": "script", "EVENT_NGPC_FIGHT_SCRIPT": "script", "EVENT_THREAD_START": "true"}
 
 
 def _sub_script_uses(script, names):

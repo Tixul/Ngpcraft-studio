@@ -128,6 +128,11 @@ def sheet_window(sheet):
     return max((len({found[spr.tile][0] for spr in frame}) for frame in sheet.frames), default=0)
 
 
+def body_palettes(sheets):
+    """Palettes one side of a FIGHTING scene takes: those of the sheet with the most."""
+    return max(1, 1 + max((s.palette for sheet in sheets for f in sheet.frames for s in f), default=0))
+
+
 def single_instance_sheets(actor_sheets, excluded=()):
     """Sheets one actor at most can show: actor_sheets = the sheet of each actor
     (player first); excluded = sheets a script can give to any actor, projectiles,
@@ -173,7 +178,7 @@ def sprite_tile_budget(sheets, tile_base, tile_limit=512, single=frozenset(), wh
 
 
 def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, shadow=False, priority=PRIORITY_FRONT, *, shared_text=False,
-                   behind_level=PRIORITY_BEHIND, recycle=None, patch=False, tile_limit=512, single=frozenset()):
+                   behind_level=PRIORITY_BEHIND, recycle=None, patch=False, tile_limit=512, single=frozenset(), one_window=False):
     """sheets: NgpcSheet list; palettes: 8 slots of (c0, c1, c3) RGB444 (GB Studio
     getSpritePalette keeps colors 0, 1 and 3; color index 0 is transparent).
     shadow: the scene's colours go to the fade manager's palette shadow
@@ -181,10 +186,13 @@ def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, sh
     the hardware; the scene change shows them at the current fade step.
     recycle (sprite_recycle.py): (palettes, slot of each); a drawn frame loads its
     sheet's recycled palettes (NgpcSheet.recycled), published at the next commit.
-    patch: the GBVM runtime's ngc_palette_patch writes them (fade shadow, fades)."""
+    patch: the GBVM runtime's ngc_palette_patch writes them (fade shadow, fades).
+    one_window (FIGHTING scenes): every sheet is streamed, any of them in either of two
+    windows (the two sides) ; tiles and OAM then change in the same vertical blank. The
+    frames name the tiles and the palettes of side 0 ; ngc_sprite_side = 1 shifts them."""
     if len(palettes) not in (8, 16) or any(len(p) != 3 for p in palettes):
         raise CompileError(f"{where}: 8 sprite palettes of 3 colors expected (16 with native sheets)")
-    streamed = stream_plan(sheets, tile_base, tile_limit, single, where)
+    streamed = tuple(range(len(sheets))) if one_window else stream_plan(sheets, tile_base, tile_limit, single, where)
     resident = [i for i in range(len(sheets)) if i not in streamed]
     tiles, resident_maps = pool_tiles([sheets[i] for i in resident])
     maps = [None] * len(sheets)
@@ -194,7 +202,9 @@ def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, sh
     at = tile_base + len(tiles)
     for i in streamed:
         windows[i] = (at, sheet_window(sheets[i]), pool_tiles([sheets[i]]))
-        at += 2 * windows[i][1]
+        at += 0 if one_window else 2 * windows[i][1]
+    if one_window:
+        at += 2 * max(w for _, w, _ in windows.values())
     if at > tile_limit:
         if streamed:
             raise CompileError(f"{where}: sprite tiles from {tile_base} reach {at - 1} with the sheets one actor "
@@ -250,7 +260,7 @@ def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, sh
                 level = behind_level if spr.behind else priority
                 attr = (0x80 if spr.hflip != hflip else 0) | (0x40 if spr.vflip != vflip else 0) | level | chain | (tile >> 8)
                 words.append((tile & 255) | attr << 8)
-                if window is not None:
+                if window is not None and not one_window:
                     other = tile + window[1]           # the same tile in the second half
                     alt_words.append((other & 255) | ((attr & 0xFE) | (other >> 8)) << 8)
                 if i == 0:
@@ -258,7 +268,7 @@ def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, sh
                 else:
                     prev = frame[i - 1]
                     words.append(((spr.x - prev.x) & 255) | ((spr.y - prev.y) & 255) << 8)
-                if window is not None:
+                if window is not None and not one_window:
                     alt_words.append(words[-1])
                 pals.append(spr.palette)
     alt_base = len(words)                 # second-half words follow the others
@@ -395,7 +405,11 @@ def sprites_source(sheets, tile_base, palettes, where="scene sprites", top=0, sh
               "    if (ngc_soam_count != 0u) ngc_soam_copy();",
               *(["    if (ngc_spal_dirty != 0u) ngc_spal_publish();"] if recycle else []), "}"]
     source = "\n".join(lines) + "\n"
-    if streamed:
+    if streamed and one_window:
+        source = _one_window_source(source, [windows[i] for i in streamed], [sheets[i].name for i in streamed],
+                                    tile_at, tile_n, stream_tiles, where,
+                                    body_palettes(sheets))
+    elif streamed:
         source = _stream_source(source, [windows[i] for i in streamed], [sheets[i].name for i in streamed],
                                 stream_of, [alt_base + a for a in alt_start], tile_at, tile_n, stream_tiles,
                                 alt_words, where)
@@ -425,6 +439,72 @@ def _sub(source, old, new, where):
     if source.count(old) != 1:
         raise CompileError(f"{where}: streamed sheet hook missing (internal): {old.strip()[:60]!r}")
     return source.replace(old, new)
+
+
+STREAM_BLOCK = ["/* ROM -> character RAM, one block; same idiom as ngc_frame_copy. */",
+                "static void ngc_st_block(void)", "{",
+                '    __asm("ld xhl, (_ngc_st_src)");', '    __asm("ld xde, 0");', '    __asm("ld de, (_ngc_st_dst)");',
+                '    __asm("ld bc, (_ngc_st_words)");', '    __asm("ldirw");', "}", ""]
+
+
+def _one_window_source(source, windows, names, tile_at, tile_n, stream_tiles, where, palettes):
+    """The renderer with the sheets streamed in ONE window per side: the tiles of every new
+    picture and the OAM are copied in the same vertical blank, or none of them (the
+    previous picture then stays whole on screen until the next blank)."""
+    count, width, base = 2, max(w for _, w, _ in windows), windows[0][0]
+    lines = [f"/* Streamed sheets, one window per side: {', '.join(names)}. */"]
+    c_array(lines, "spr_tat", tile_at)
+    c_array(lines, "spr_tn", tile_n, "unsigned char")
+    c_array(lines, "spr_stile", stream_tiles or [0])
+    c_array(lines, "spr_sbase", [0xA000 + (base + k * width) * 16 for k in (0, 1)])
+    lines += ["unsigned char ngc_sprite_side;    /* 0 or 1: the window and the palettes of the next drawing */",
+              f"static unsigned short ngc_st_in[{count}];    /* frame whose tiles are in the window, 0xFFFF = none */",
+              f"static unsigned short ngc_st_cur[{count}];   /* frame of the drawing in progress */",
+              "static unsigned long ngc_st_src;", "static unsigned short ngc_st_dst;", "static unsigned short ngc_st_words;",
+              "static unsigned char ngc_st_hold;   /* slots to copy at least: a drawing not published */", "",
+              "static void ngc_st_reset(void)", "{", "    unsigned char j;",
+              f"    for (j = 0u; j < {count}u; ++j) {{ ngc_st_in[j] = 0xFFFFu; ngc_st_cur[j] = 0xFFFFu; }}",
+              "    ngc_st_hold = 0u;", "}", "", *STREAM_BLOCK]
+    source = _sub(source, "void ngc_sprites_load(void)\n", "\n".join(lines) + "\nvoid ngc_sprites_load(void)\n", where)
+    source = _sub(source, "    ngc_oam_used = 0u;\n    ngc_oam_prev = 0u;\n    ngc_soam_count = 0u;\n",
+                  "    ngc_oam_used = 0u;\n    ngc_oam_prev = 0u;\n    ngc_soam_count = 0u;\n    ngc_st_reset();\n", where)
+    source = _sub(source, "    /* d: position word of the first sprite in the shadow. */\n",
+                  "    ngc_st_cur[ngc_sprite_side] = frame;\n"
+                  "    cached = ngc_sprite_side ? (unsigned short)(frame | 0x8000u) : frame;\n"
+                  "    /* d: position word of the first sprite in the shadow. */\n", where)
+    source = _sub(source, "    unsigned char n;\n    unsigned char k;\n    if (frame",
+                  "    unsigned char n;\n    unsigned char k;\n    unsigned short cached;\n    if (frame", where)
+    source = _sub(source, "    if (*key != frame) {\n", "    if (*key != cached) {\n", where)
+    # the second side: tile numbers (9 bits, the last one is below 512) and palettes further on
+    source = _sub(source, "        *key++ = frame;\n",
+                  "        if (ngc_sprite_side) {\n            q = d - 1;\n            p = ngc_scol + ngc_oam_used;\n"
+                  f"            for (k = n; k; --k) {{ *q += {width}u; q += 2; *p = (unsigned char)(*p + {palettes}u); ++p; }}\n"
+                  "        }\n        *key++ = cached;\n", where)
+    return _sub(source, "void ngc_sprites_commit(void)\n{\n",
+                "void ngc_sprites_commit(void)\n{\n    unsigned char j;\n    unsigned char line;\n"
+                "    unsigned short f;\n    unsigned short n;\n    n = 0u;\n"
+                f"    for (j = 0u; j < {count}u; ++j) {{\n"
+                "        f = ngc_st_cur[j];\n"
+                "        if (f == ngc_st_in[j]) continue;\n"
+                "        /* a picture and the same one turned over have the same tiles */\n"
+                "        if (ngc_st_in[j] != 0xFFFFu && spr_tat[f] == spr_tat[ngc_st_in[j]] && spr_tn[f] == spr_tn[ngc_st_in[j]])\n"
+                "            ngc_st_in[j] = f;\n"
+                "        else n += spr_tn[f];\n    }\n"
+                "    if (n != 0u) {\n"
+                "        line = *(volatile unsigned char *)0x8009;   /* RAS.V: 152..198 = vertical blank ; 3 tiles a line */\n"
+                "        if (line < 152u || line > 197u || (unsigned short)(197u - line) * 3u < n) {\n"
+                "            if (ngc_soam_count > ngc_st_hold) ngc_st_hold = (unsigned char)ngc_soam_count;\n"
+                "            return;\n        }\n"
+                f"        for (j = 0u; j < {count}u; ++j) {{\n"
+                "            f = ngc_st_cur[j];\n"
+                "            if (f == ngc_st_in[j]) continue;\n"
+                "            ngc_st_src = (unsigned long)(spr_stile + spr_tat[f]);\n"
+                "            ngc_st_dst = spr_sbase[j];\n"
+                "            ngc_st_words = (unsigned short)((unsigned short)spr_tn[f] << 3);\n"
+                "            if (ngc_st_words != 0u) ngc_st_block();\n"
+                "            ngc_st_in[j] = f;\n        }\n    }\n"
+                "    if (ngc_st_hold > ngc_soam_count) ngc_soam_count = ngc_st_hold;\n"
+                "    ngc_st_hold = 0u;\n", where)
 
 
 def _stream_source(source, windows, names, stream_of, alt, tile_at, tile_n, stream_tiles, alt_words, where):

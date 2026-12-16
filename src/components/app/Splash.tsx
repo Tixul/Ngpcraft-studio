@@ -34,6 +34,7 @@ import gbhtmlPreview from "assets/templatePreview/gbhtml.png";
 import blankPreview from "assets/templatePreview/blank.png";
 import ngpcPreview from "assets/templatePreview/ngpc.png";
 import ngpcNinjaRunPreview from "assets/templatePreview/ngpc_ninja_run.png";
+import ngpcFightPreview from "assets/templatePreview/ngpc_fight.png";
 import useWindowFocus from "ui/hooks/use-window-focus";
 import l10n from "shared/lib/lang/l10n";
 import API from "renderer/lib/api";
@@ -179,6 +180,14 @@ const Splash = () => {
         preview: ngpcNinjaRunPreview,
         videoPreview: false,
         description: l10n("SPLASH_NGPC_DEMO_PROJECT_DESCRIPTION"),
+      },
+      {
+        // NgpCraft: the FIGHTING scene type, made by ngpcraft-v3/tools/make_fight_template.py.
+        id: "ngpc_fight",
+        name: l10n("SPLASH_NGPC_FIGHT_PROJECT"),
+        preview: ngpcFightPreview,
+        videoPreview: false,
+        description: l10n("SPLASH_NGPC_FIGHT_PROJECT_DESCRIPTION"),
       },
       {
         id: "blank",

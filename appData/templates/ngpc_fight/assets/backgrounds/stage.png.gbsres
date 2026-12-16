@@ -1,0 +1,13 @@
+{
+  "_resourceType": "background",
+  "id": "2414bd4b-b4c0-5575-9673-60072b294d37",
+  "name": "stage",
+  "symbol": "bg_stage",
+  "tileColors": "",
+  "filename": "stage.png",
+  "width": 38,
+  "height": 21,
+  "imageWidth": 304,
+  "imageHeight": 168,
+  "autoColor": false
+}

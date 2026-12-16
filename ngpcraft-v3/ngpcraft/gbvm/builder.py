@@ -716,7 +716,7 @@ class ScriptBuilder:
         from .custom_events import compile_sub_script
         prefix = KINDS[kind][0]
         slot = label(event, kind)
-        name = "Platformer" if kind == "platform" else "Adventure"
+        name = {"platform": "Platformer", "adventure": "Adventure", "fighting": "Fight"}[kind]
         self._add_comment(f"Remove {name} State Script" if remove else f"Set {name} Script")
         if not remove:
             script = script or []
@@ -783,6 +783,47 @@ class ScriptBuilder:
         self._get_mem_int16(".ARG0", "ngc_battery")
         self._store_arg0(variable)
         self._stack_pop(1)
+        self._add_nl()
+
+    def ngpc_fight_read(self, info, variable):
+        """EVENT_NGPC_FIGHT_READ: one of fighting.INFO (fight_scene.c) into a variable."""
+        from ..fighting import INFO
+        if info not in INFO:
+            raise CompileError(f"{self.source}: {info!r}: expected one of {', '.join(INFO)}")
+        self._add_comment(f"NGPC Store {info} In Variable")
+        self._stack_push_const(0)
+        self._get_mem_int16(".ARG0", info)
+        self._store_arg0(variable)
+        self._stack_pop(1)
+        self._add_nl()
+
+    def ngpc_fight_set(self, info, operation, value):
+        """EVENT_NGPC_FIGHT_SET: one of fighting.SETTABLE, set, raised or lowered."""
+        from ..fighting import OPERATIONS, SETTABLE
+        if info not in SETTABLE:
+            raise CompileError(f"{self.source}: {info!r}: expected one of {', '.join(SETTABLE)}")
+        if operation not in OPERATIONS:
+            raise CompileError(f"{self.source}: {operation!r}: expected one of {', '.join(OPERATIONS)}")
+        self._add_comment(f"NGPC Fight {operation} {info}")
+        self._add_dependency(info)
+        rpn_ops, fetch_ops = self._precompile(value)
+        locals_lookup = self._perform_fetch_operations(fetch_ops)
+        rpn = self._rpn()
+        if OPERATIONS[operation]:
+            rpn.ref_mem(".MEM_I16", info)
+        self._perform_value_rpn(rpn, rpn_ops, locals_lookup)
+        if OPERATIONS[operation]:
+            rpn.operator(OPERATIONS[operation])
+        rpn.mem_set(".MEM_I16", info).stop()
+        self._add_nl()
+
+    def ngpc_fight_end_round(self, winner):
+        """EVENT_NGPC_FIGHT_END_ROUND: one of fighting.WINNERS."""
+        from ..fighting import WINNERS
+        if winner not in WINNERS:
+            raise CompileError(f"{self.source}: {winner!r}: expected one of {', '.join(WINNERS)}")
+        self._add_comment(f"NGPC Fight End Round {winner}")
+        self._set_const_mem_int16("fight_end", WINNERS[winner])
         self._add_nl()
 
     def ngpc_if_language(self, language, true_path=None, false_path=None):
@@ -2159,7 +2200,8 @@ class ScriptBuilder:
         if "engineFields" in self.options:
             return self.options["engineFields"]
         from ..project import load_model
-        return load_model()["engineFields"]
+        from ..fighting import FIELDS
+        return {**load_model()["engineFields"], **{field["key"]: field for field in FIELDS}}
 
     def engine_field_set_to_script_value(self, key, value):
         """scriptBuilder.ts engineFieldSetToScriptValue."""

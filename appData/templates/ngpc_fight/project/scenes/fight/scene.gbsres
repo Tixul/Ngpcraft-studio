@@ -1,0 +1,272 @@
+{
+  "_resourceType": "scene",
+  "id": "88354c29-863d-51ac-be66-d76f9bda370a",
+  "_index": 2,
+  "type": "FIGHTING",
+  "name": "Fight",
+  "symbol": "scene_fight",
+  "x": 1000,
+  "y": 150,
+  "width": 38,
+  "height": 21,
+  "backgroundId": "2414bd4b-b4c0-5575-9673-60072b294d37",
+  "tilesetId": "",
+  "colorModeOverride": "none",
+  "paletteIds": [],
+  "spritePaletteIds": [],
+  "autoFadeSpeed": 1,
+  "script": [
+    {
+      "id": "81ef9881-7d8f-5076-b043-e5fbb037d345",
+      "command": "EVENT_SHOW_SPRITES",
+      "args": {}
+    },
+    {
+      "id": "5fdd6ec9-4e84-56a6-bc8d-171e94a58fc6",
+      "command": "EVENT_MUSIC_PLAY",
+      "args": {
+        "musicId": "26570a53-0e57-57c2-9feb-ae7293f0183c"
+      }
+    },
+    {
+      "id": "4796d6ef-eb73-5e1a-967b-62b38cea0c85",
+      "command": "EVENT_IF",
+      "args": {
+        "condition": {
+          "type": "eq",
+          "valueA": {
+            "type": "variable",
+            "value": "0"
+          },
+          "valueB": {
+            "type": "number",
+            "value": 3
+          }
+        },
+        "__collapseElse": false
+      },
+      "children": {
+        "true": [
+          {
+            "id": "4e780242-1d9a-57bf-879e-925f1276e4e0",
+            "command": "EVENT_SET_INPUT_SCRIPT",
+            "args": {
+              "input": [
+                "start"
+              ],
+              "override": true
+            },
+            "children": {
+              "true": [
+                {
+                  "id": "9cb4bc56-576b-59e6-a269-4130f6506ca2",
+                  "command": "EVENT_MUSIC_STOP",
+                  "args": {}
+                },
+                {
+                  "id": "53a8f07d-ca85-5b37-bf89-38e65f560d9d",
+                  "command": "EVENT_SWITCH_SCENE",
+                  "args": {
+                    "sceneId": "6c573fca-c39e-5b33-8dad-cd5b13f58566",
+                    "x": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "y": {
+                      "type": "number",
+                      "value": 0
+                    },
+                    "direction": "",
+                    "fadeSpeed": 2
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "false": []
+      }
+    },
+    {
+      "id": "0d953063-b3b4-522a-a981-4dbb47fc4641",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "hit"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "76d622da-e75c-54dc-a1b0-45c82dced055",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "crash",
+              "wait": false,
+              "priority": "medium",
+              "frequency": 200,
+              "duration": 0.1,
+              "pitch": 4
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "9e885d17-78c1-598f-8579-cde9f0205c10",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "guard"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "e1799681-0c95-5762-8639-ef7e89e76582",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "tone",
+              "wait": false,
+              "priority": "medium",
+              "frequency": 180,
+              "duration": 0.04
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "4e25c655-76f1-5c0b-b41f-fa22cb90ea6d",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "shot"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "4502588d-0e4f-539a-a34d-265d5e894ed6",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "beep",
+              "wait": false,
+              "priority": "medium",
+              "pitch": 6,
+              "frequency": 200,
+              "duration": 0.2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "4b3d87b7-7db3-5819-9ec8-60ba286a9698",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "super"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "fc354d82-9cd8-5bdc-a508-a6e0fbd6233a",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "beep",
+              "wait": false,
+              "priority": "medium",
+              "pitch": 8,
+              "frequency": 200,
+              "duration": 0.4
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "e5d44bec-6fab-52ef-be62-7d26146fbddf",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "ko"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "0a61e9ca-d53a-5581-950e-054fd14a5af6",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "crash",
+              "wait": false,
+              "priority": "medium",
+              "frequency": 200,
+              "duration": 0.5,
+              "pitch": 6
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "d0f84426-b339-5548-b54e-b513e3432a12",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "fightStart"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "12bda1e6-1b88-51b8-9915-08f2492956c1",
+            "command": "EVENT_SOUND_PLAY_EFFECT",
+            "args": {
+              "type": "tone",
+              "wait": false,
+              "priority": "medium",
+              "frequency": 600,
+              "duration": 0.2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "23816edc-743d-5e61-865b-fe842a0c3065",
+      "command": "EVENT_NGPC_FIGHT_SCRIPT",
+      "args": {
+        "event": "matchEnd"
+      },
+      "children": {
+        "script": [
+          {
+            "id": "0ecb2c5c-716b-5455-b156-60658e9df015",
+            "command": "EVENT_NGPC_FIGHT_READ",
+            "args": {
+              "info": "fight_winner",
+              "variable": "4"
+            }
+          },
+          {
+            "id": "fed6d75a-20b6-5936-b0cd-f615e9b3e345",
+            "command": "EVENT_MUSIC_STOP",
+            "args": {}
+          },
+          {
+            "id": "3cfa6645-20f5-54bf-b7ec-56cbfbbe7c3f",
+            "command": "EVENT_SWITCH_SCENE",
+            "args": {
+              "sceneId": "e9df0a0f-be5d-5e84-898a-f0d5ad49b4e7",
+              "x": {
+                "type": "number",
+                "value": 0
+              },
+              "y": {
+                "type": "number",
+                "value": 0
+              },
+              "direction": "",
+              "fadeSpeed": 2
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "playerHit1Script": [],
+  "playerHit2Script": [],
+  "playerHit3Script": [],
+  "collisions": ""
+}

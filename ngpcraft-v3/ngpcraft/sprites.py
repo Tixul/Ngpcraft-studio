@@ -170,26 +170,42 @@ def optimise_tiles(image, sprite_width, sprite_height, metasprites, mode):
             mask = blit(mask, sliced, origin_x + tile["x"], origin_y - tile["y"])
             all_tiles.append(visible)
             tile_ids.append(tile["id"])
-    uniq, lookup = [], {}
+    # The first unique tile that matches, in order, as GB Studio's double loop finds it. A tile
+    # without hidden pixels only equals its exact copy or a tile that has some: exact copies are
+    # found in a dictionary (big fighter sheets: thousands of tiles), the others one by one.
+    uniq, lookup, exact, loose = [], {}, {}, []
+    flags_of = ((False, False), (True, False), (False, True), (True, True))
+
+    def record(ui):
+        data = uniq[ui].data
+        if UNKNOWN in data:
+            loose.append(ui)
+        else:
+            exact[tuple(data)] = min(ui, exact[tuple(data)]) if tuple(data) in exact else ui
     for tile, tile_id in zip(all_tiles, tile_ids):
         if is_blank(tile):
             lookup[tile_id] = None
             continue
-        found = False
-        for ui, uniq_tile in enumerate(uniq):
-            fx, fy = flip_x(tile), flip_y(tile)
-            for candidate, flags in ((tile, (False, False)), (fx, (True, False)),
-                                     (fy, (False, True)), (flip_x(fy), (True, True))):
-                if is_equal(candidate, uniq_tile):
-                    uniq[ui] = merge(uniq_tile, candidate)
-                    lookup[tile_id] = (ui * step,) + flags
-                    found = True
-                    break
-            if found:
-                break
-        if not found:
+        fy = flip_y(tile)
+        candidates = (tile, flip_x(tile), fy, flip_x(fy))
+        if UNKNOWN in tile.data or len({c for c in tile.data if c >= NATIVE_BASE}) > 3:
+            order = range(len(uniq))
+        else:
+            hit = min((exact[tuple(c.data)] for c in candidates if tuple(c.data) in exact), default=None)
+            order = [ui for ui in loose if hit is None or ui < hit] + ([] if hit is None else [hit])
+        found = next(((ui, n) for ui in order for n in range(4) if is_equal(candidates[n], uniq[ui])), None)
+        if found is None:
             lookup[tile_id] = (len(uniq) * step, False, False)
             uniq.append(tile)
+            record(len(uniq) - 1)
+            continue
+        ui, n = found
+        lookup[tile_id] = (ui * step,) + flags_of[n]
+        if UNKNOWN in uniq[ui].data:
+            uniq[ui] = merge(uniq[ui], candidates[n])
+            if UNKNOWN not in uniq[ui].data:
+                loose.remove(ui)
+                record(ui)
     out = []
     for tile in uniq:
         out.append(unknown_to_transparent(slice_image(tile, 0, 0, 8, 8)))
@@ -353,7 +369,7 @@ class NgpcSheet:
         return max((len(f) for f in self.frames), default=0)
 
 
-def ngpc_sheet(sheet, image, default_mode="8x16", where=None, *, mono=False, native=False):
+def ngpc_sheet(sheet, image, default_mode="8x16", where=None, *, mono=False, native=False, limit=64):
     """Hardware sprites from a GB Studio sheet. Refusals are localized, never silent.
     native: `image` holds native_index pixels; each tile takes one of the sheet's
     own palettes instead of the GB Studio palette of its metasprite tile."""
@@ -384,8 +400,8 @@ def ngpc_sheet(sheet, image, default_mode="8x16", where=None, *, mono=False, nat
                 top, bottom = (tile + 1, tile) if vf else (tile, tile + 1)
                 out += [HardwareSprite(ox, oy, top, hf, vf, slots[top] if slots else pal, behind),
                         HardwareSprite(ox, oy + 8, bottom, hf, vf, slots[bottom] if slots else pal, behind)]
-        if len(out) > 64:
-            raise CompileError(f"{where}: metasprite {n} needs {len(out)} hardware sprites, limit 64")
+        if len(out) > limit:      # more: a picture drawn on a plane (fighting.py)
+            raise CompileError(f"{where}: metasprite {n} needs {len(out)} hardware sprites, limit {limit}")
         frames.append(tuple(out))
     return NgpcSheet(sheet["name"], compiled["mode"], tuple(tuple(t.data) for t in compiled["tiles"]),
                      tuple(frames), tuple(compiled["metasprites_order"]),

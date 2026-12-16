@@ -21,10 +21,14 @@ ADVENTURE_CALLBACKS = {'groundStart':('GROUND_INIT',0),'groundEnd':('GROUND_END'
  'blankStart':('BLANK_INIT',6),'blankEnd':('BLANK_END',7),'dashReady':('DASH_READY',8),
  'runStart':('RUN_INIT',9),'runEnd':('RUN_END',10),'pushStart':('PUSH_INIT',11),'pushEnd':('PUSH_END',12)}
 
+from ..fighting import EVENTS as FIGHTING_CALLBACKS        # ours: ngpcraft/fighting.py, fight_scene.h
+
 # kind -> (C prefix, constant prefix, callbacks, default event, NGPC name)
 KINDS = {'platform': ('plat', 'PLATFORM_', CALLBACKS, 'fallStart', 'platform'),
-         'adventure': ('adv', 'ADVENTURE_', ADVENTURE_CALLBACKS, 'groundStart', 'adventure')}
+         'adventure': ('adv', 'ADVENTURE_', ADVENTURE_CALLBACKS, 'groundStart', 'adventure'),
+         'fighting': ('fight', 'FIGHTING_', FIGHTING_CALLBACKS, 'roundStart', 'fighting')}
 CONSTANTS = {'PLATFORM_'+name:index for name,index in CALLBACKS.values()}
+CONSTANTS.update({'FIGHTING_'+name:index for name,index in FIGHTING_CALLBACKS.values()})
 # VM_CALL_NATIVE indexes (NGPC native table, assembler.py).
 CALL_NATIVES = {'plat_callback_attach':3,'plat_callback_detach':4,
                 'adv_callback_attach':5,'adv_callback_detach':6,
@@ -33,7 +37,9 @@ CALL_NATIVES = {'plat_callback_attach':3,'plat_callback_detach':4,
                 # NGPC: console clock, power off (ngpc_system.py).
                 'ngc_clock_get':8, 'ngc_shutdown':9,
                 # translated CustomProjectile: the removal script (projectile_custom.py).
-                'set_removal_script':10}
+                'set_removal_script':10,
+                # ours: the same bodies as the platformer's, for the events of a fight.
+                'fight_callback_attach':11,'fight_callback_detach':12}
 
 
 def _runtime(kind):
@@ -59,7 +65,7 @@ def natives(text, kind='platform'):
     return f'b_{c}_callback_attach' in text, f'b_{c}_callback_detach' in text
 
 def function(name, kind='platform'):
-    code=_runtime(kind)['code']
+    code=_runtime(kind)['code'] if kind != 'fighting' else _runtime('platform')['code'].replace('plat_callback_', 'fight_callback_').replace('plat_events', 'fight_events')
     match=re.search(r'^(?:static )?void '+name+r'\([^\n]*\)\s*\{.*?^\}',code,re.M|re.S)
     if not match:raise CompileError('state callback source changed: '+name)
     return match.group()

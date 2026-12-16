@@ -112,7 +112,7 @@ def collision_capacity(scripts, custom_events=None, warnings=None):
             'EVENT_ACTOR_HIDE','EVENT_ACTOR_SHOW','EVENT_ACTOR_COLLISIONS_DISABLE',
             'EVENT_ACTOR_COLLISIONS_ENABLE','EVENT_ACTOR_ACTIVATE','EVENT_ACTOR_DEACTIVATE',
             'EVENT_ACTOR_SET_STATE','EVENT_ACTOR_STOP_UPDATE','EVENT_IF','EVENT_GROUP',
-            'EVENT_IF_ACTOR_RELATIVE_TO_ACTOR','EVENT_IF_ACTOR_AT_POSITION','EVENT_SET_PLATFORMER_CALLBACK_SCRIPT','EVENT_REMOVE_PLATFORMER_CALLBACK_SCRIPT',
+            'EVENT_IF_ACTOR_RELATIVE_TO_ACTOR','EVENT_IF_ACTOR_AT_POSITION','EVENT_SET_PLATFORMER_CALLBACK_SCRIPT','EVENT_REMOVE_PLATFORMER_CALLBACK_SCRIPT','EVENT_NGPC_FIGHT_SCRIPT','EVENT_NGPC_FIGHT_SCRIPT_REMOVE','EVENT_NGPC_FIGHT_READ','EVENT_NGPC_FIGHT_SET','EVENT_NGPC_FIGHT_END_ROUND',
             'EVENT_IF_ACTOR_DISTANCE_FROM_ACTOR','EVENT_PLAYER_SET_SPRITE',
             'EVENT_SCRIPT_LOCK','EVENT_SCRIPT_UNLOCK',
             # one VM instruction or none, no wait (scriptBuilder playerBounce, actorSetSprite,
@@ -197,7 +197,7 @@ def collision_capacity(scripts, custom_events=None, warnings=None):
             if c=='EVENT_ACTOR_ACTIVATE': activations+=1
             # Sum mutually exclusive branches: conservative and independent of values.
             for key,child in (e.get('children') or {}).items():
-                if c in ('EVENT_SET_PLATFORMER_CALLBACK_SCRIPT', 'EVENT_SET_ADVENTURE_CALLBACK_SCRIPT',
+                if c in ('EVENT_SET_PLATFORMER_CALLBACK_SCRIPT', 'EVENT_SET_ADVENTURE_CALLBACK_SCRIPT', 'EVENT_NGPC_FIGHT_SCRIPT',
                          'EVENT_CALL_CUSTOM_EVENT') and key == 'script': continue
                 d,a=bounds(child,f'{here}.children.{key}',depth);duration+=d;activations+=a
         return duration,activations

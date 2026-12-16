@@ -13,7 +13,7 @@ from .scene_actors import actors_source
 from .background_stream import stream_source, view_of
 from .compiler import CompileError
 from .scene_sprites import (PRIORITY_BEHIND, PRIORITY_BETWEEN, PRIORITY_FRONT, single_instance_sheets,
-                            sprite_tile_budget, sprites_source, stream_plan)
+                            sheet_window, sprite_tile_budget, sprites_source, stream_plan)
 from .ui_text import UI_TILE_FIRST
 from .scene_planes import BACK_PLANE, FRONT_PLANE, plane_report
 
@@ -74,6 +74,9 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
     where = f"scene {scene.name}"
     view_h, top = view_of(bg)
     second = scene.second_background
+    fight = scene.fighting
+    if fight is not None and text:
+        raise CompileError(f"{where}: texts are not delivered in a FIGHTING scene (the front plane is the bars')")
     shared_text = bool(text and (second is not None or bg.complement_cells or bg.priority_cells))
     from .sprite_behind import behind_tiles, check_behind_exact
     behind = behind_tiles(render_sheets)
@@ -96,13 +99,15 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
     files = {"src/scene_stream.c": streaming,
              "src/scene_sprites.c": sprites_source(render_sheets, sprite_base, scene.palettes,
                                                    where=f"scene {scene.name}", top=top, shadow=shadow,
-                                                   priority=PRIORITY_BETWEEN if bg.priority_cells or (text and not shared_text) else PRIORITY_FRONT,
+                                                   priority=PRIORITY_BETWEEN if fight is not None or bg.priority_cells or (text and not shared_text) else PRIORITY_FRONT,
                                                    shared_text=shared_text,
                                                    # second background behind: a GB priority sprite goes
                                                    # between the planes, behind the main one only.
                                                    behind_level=PRIORITY_BETWEEN if second is not None and second[3]
                                                    else PRIORITY_BEHIND, recycle=scene.sprite_recycle, patch=patch,
-                                                   tile_limit=tile_limit, single=single),
+                                                   tile_limit=tile_limit,
+                                                   single=single,
+                                                   one_window=fight is not None),
              "src/scene_actors.c": actors_source(list(scene.actors), scene.sheets, bg.height, view_h=view_h,
                                                  moves=moves, bounds=scene.bounds, collisions=scene.collisions,
                                                  width_px=bg.width, updates=updates, cancel=cancel,
@@ -197,10 +202,11 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
         files["src/scene_stream.c"] += "\n" + replace_source(bg, scene.replace_plan)
     report = {"scene": scene.name, "background": bg.report(), "planes": plane_report(bg, text=text, second=second is not None),
               "sheets": [s.name for s in scene.sheets],
-              "sprite_tiles": sprite_tile_budget(render_sheets, sprite_base, tile_limit, single, where),
+              "sprite_tiles": (2 * max(sheet_window(s) for s in fight.sheets) if fight is not None else
+                               sprite_tile_budget(render_sheets, sprite_base, tile_limit, single, where)),
               **({"sprite_streamed": [render_sheets[i].name for i in
                                       stream_plan(render_sheets, sprite_base, tile_limit, single, where)]}
-                 if stream_plan(render_sheets, sprite_base, tile_limit, single, where) else {}),
+                 if fight is None and stream_plan(render_sheets, sprite_base, tile_limit, single, where) else {}),
               "actors": list(scene.names), "view": {"height": view_h, "top_band": top},
               "warnings": ([f"scene {scene.name}: background {bg.width}x{bg.height} px shown with black "
                             f"bands of {top} px above and below; replace or adapt it to 152 px "
@@ -270,6 +276,12 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
         # native_variants.py (PLAN_MEGAMAN L5): what ngc_bg_variant writes.
         plane, sets = scene.color_variants
         report["color_variants"] = {"plane": plane, "sets": [[list(words), backdrop] for words, backdrop in sets]}
+    if fight is not None:
+        from dataclasses import replace
+        from .fighting import EVENTS, attach
+        events = tuple(getattr(topdown, "events", ()))
+        scene = replace(scene, fighting=replace(fight, events=events, hold=EVENTS["matchEnd"][1] in events))
+        files, report["fighting"] = attach(files, scene, sprite_base + report["sprite_tiles"], shadow)
     if speedups:
         # docs/ETUDE_CADENCE.md §6.2: last, once every renderer variant is in the C.
         from .sprite_fast import fast_draw

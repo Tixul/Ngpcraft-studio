@@ -106,6 +106,11 @@ ENGINE_MEMORY.update(_translated_memory())
 # (0x6F87) and Battery_Voltage (0x6F80, a word), after every other index (exports unchanged).
 NGPC_SYSTEM_MEMORY = ("ngc_language", "ngc_battery")
 ENGINE_MEMORY.update({name: max(ENGINE_MEMORY.values()) + 1 + i for i, name in enumerate(NGPC_SYSTEM_MEMORY)})
+# FIGHTING scenes (fighting.py): settings and what the scripts read, last again.
+def _fight_memory():
+    from ..fighting import FIELDS, INFO
+    return {name: max(ENGINE_MEMORY.values()) + 1 + i for i, name in enumerate((*(f["key"] for f in FIELDS), *INFO, "fight_end"))}
+ENGINE_MEMORY.update(_fight_memory())
 # RPN pseudo-macros (vm.i) -> the vm_rpn case they need (vm.h VM_OP_*).
 RPN_MACROS = {".R_INT8": "VM_OP_INT8", ".R_INT16": "VM_OP_INT16", ".R_REF": "VM_OP_REF",
               ".R_REF_IND": "VM_OP_REF_IND", ".R_REF_SET": "VM_OP_REF_SET",

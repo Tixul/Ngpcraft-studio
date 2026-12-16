@@ -1,0 +1,13 @@
+{
+  "_resourceType": "background",
+  "id": "b069d999-775a-536a-869f-00a6498e0c52",
+  "name": "bars",
+  "symbol": "bg_bars",
+  "tileColors": "",
+  "filename": "bars.png",
+  "width": 20,
+  "height": 19,
+  "imageWidth": 160,
+  "imageHeight": 152,
+  "autoColor": false
+}

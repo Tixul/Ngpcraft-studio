@@ -1,0 +1,13 @@
+{
+  "_resourceType": "background",
+  "id": "3aa9ddbd-5afd-5d3c-be53-42cfbfc0d73f",
+  "name": "choice",
+  "symbol": "bg_choice",
+  "tileColors": "",
+  "filename": "choice.png",
+  "width": 20,
+  "height": 19,
+  "imageWidth": 160,
+  "imageHeight": 152,
+  "autoColor": false
+}

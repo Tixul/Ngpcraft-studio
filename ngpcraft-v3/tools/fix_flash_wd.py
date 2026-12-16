@@ -30,7 +30,7 @@ assert len(NEW_STUB) == 101
 
 def v3_stub():
     """The 101 bytes of the V3 driver, validated on a console on 2026-10-17: the reference."""
-    src = Path(r"C:\Users\wilfr\Documents\GitHub\Ngpcraft-studio\ngpcraft-v3\ngpcraft\runtime\save_flash.c").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "ngpcraft" / "runtime" / "save_flash.c").read_text(encoding="utf-8")
     table = src[src.index("ngc_erase_stub[101]"):]
     table = table[table.index("{") + 1:table.index("};")]
     return bytes(int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{2})u", re.sub(r"/\*.*?\*/", "", table, flags=re.S)))

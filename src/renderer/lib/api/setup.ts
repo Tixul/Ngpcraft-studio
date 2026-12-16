@@ -1,5 +1,6 @@
 import { ipcRenderer, IpcRendererEvent, webFrame } from "electron";
 import type { NgpcCatalogue } from "shared/lib/ngpcraft/catalogue";
+import type { FighterFile } from "shared/lib/ngpcraft/fighting";
 import type {
   NgpcPalettePlan,
   NgpcSpritePalettePlan,
@@ -209,6 +210,8 @@ const APISetup = {
       spriteId: string,
     ): Promise<{ plan: NgpcSpritePalettePlan } | { error: string }> =>
       ipcRenderer.invoke("ngpcraft:sprite-palette-plan", spriteId),
+    listFighters: (): Promise<FighterFile[]> =>
+      ipcRenderer.invoke("ngpcraft:list-fighters"),
     toolDefaults: (): Promise<{
       isWindows: boolean;
       v3Path: string;

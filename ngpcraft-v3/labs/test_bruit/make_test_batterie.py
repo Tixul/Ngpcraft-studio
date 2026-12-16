@@ -11,10 +11,11 @@ Ordre (64 lignes = 8,5 s chacune) :
 """
 import copy
 import json
+import os
 import sys
 from pathlib import Path
 
-COMPO = Path(r"C:\Users\wilfr\Desktop\NGPC_RAG\04_MY_PROJECTS\Doc de dev\recherche_bgm\data\compo")
+COMPO = Path(os.environ.get("NGPC_RAG", Path.home() / "Desktop" / "NGPC_RAG")) / "04_MY_PROJECTS" / "Doc de dev" / "recherche_bgm" / "data" / "compo"
 OFF = {"a": 255, "i": 0, "n": 255}
 HIHAT, KICK_NOTE = 2, 3
 
