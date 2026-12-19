@@ -37,9 +37,15 @@ choose it, the official Toshiba TLCS-900 toolchain).
 - **Play and debug**: the Play window runs the ROM in a built-in NGPC
   emulator (WebAssembly), with the GB Studio debugger (breakpoints on
   events, variables, script contexts).
-- **Templates**: *NGPC Starter* (a first 160 × 152 scene with the player) and the two GB
-  Studio samples, converted (audio and 152 px backgrounds), which build and
-  run as they are.
+- **Fighting games**: a *Fighting* scene type for one-on-one fights (energy
+  bars, super gauge, a person or the console at 8 levels on each side, rounds,
+  training options) with its own events, and a *Fighters* editor (View menu,
+  Ctrl+9) for each fighter's moves, hit boxes, projectiles and commands.
+- **Templates**: *NGPC Starter* (a first 160 × 152 scene with the player),
+  *NGPC Demo: Ninja Run* (a complete runner), *NGPC Demo: Versus Fight* (a
+  complete versus game with two original fighters) and the two GB Studio
+  samples, converted (audio and 152 px backgrounds), which build and run as
+  they are.
 
 ## Plugins
 
@@ -152,7 +158,7 @@ The editor finds the compiler in `ngpcraft-v3/`. Packages:
 | `src/`, `test/`, `appData/` | the editor (GB Studio 4.3.2 with the NgpCraft changes); NgpCraft code is mostly under `src/**/ngpcraft/` |
 | `ngpcraft-v3/` | the NgpCraft V3 compiler (Python), its tests and labs |
 | `ngpcraft-player/` | sources of the Play window emulator build (`appData/wasm/ngpcraft-web` is the built copy) |
-| `appData/templates/ngpc/` | the *NGPC Starter* template |
+| `appData/templates/` | the starter projects: `ngpc` (*NGPC Starter*), `ngpc_ninja_run`, `ngpc_fight`, and the converted GB Studio samples `gbs2`, `gbhtml` |
 
 Branches: `ngpcraft` is NgpCraft Studio, based on the GB Studio 4.3.2
 release; `develop` follows GB Studio's own development (future 5.0, new
