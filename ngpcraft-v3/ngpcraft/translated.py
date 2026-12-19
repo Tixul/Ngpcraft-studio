@@ -43,6 +43,29 @@ def manifests():
     return found
 
 
+# Engine plugins studied and not translated, by their plugin.json name: what to do instead
+# (Continuous Scene 4.3.9 itself never comes here: continuous_scene.prepared removes it).
+NOT_TRANSLATED = {
+    "Continuous Scene Plugin": (
+        "it rewrites the Game Boy scroll renderer; NgpCraft joins the connected scenes into one scene "
+        "for the unmodified version 4.3.9 only (continuous_scene.py), and this copy differs from it: "
+        "use 4.3.9, or join the scenes yourself, one scene can span up to 4095 tiles per axis "
+        "(Help > NGPC differences from GB Studio, 28)"),
+}
+
+
+def _advice(plugin_dir):
+    """NOT_TRANSLATED's advice for a plugin folder, from its plugin.json name (None if none)."""
+    path = Path(plugin_dir) / "plugin.json"
+    if not path.is_file():
+        return None
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError:
+        return None
+    return NOT_TRANSLATED.get(meta.get("name")) if isinstance(meta, dict) else None
+
+
 def _difference(manifest, files):
     want, have = manifest["engine_files"], files
     return ([f"{p} (missing)" for p in sorted(set(want) - set(have))]
@@ -76,7 +99,9 @@ def recognize(root, names):
                            f"({close[0]['upstream']['repository']}@{close[0]['upstream']['commit'][:7]}): "
                            + ", ".join(_difference(close[0], files)))
         else:
-            refused.append(f"plugins/{name}: engine plugin not translated for the NGPC (Game Boy engine code)")
+            advice = _advice(Path(root) / "plugins" / name)
+            refused.append(f"plugins/{name}: engine plugin not translated for the NGPC (Game Boy engine code)"
+                           + (f": {advice}" if advice else ""))
     replaced = {}
     for tid, entry in found.items():
         for target in entry["manifest"]["replaces"]:
@@ -109,11 +134,17 @@ def engine_fields(project, core):
     return fields
 
 
-def script_variables():
+def script_variables(late=False):
     """Plugin C variables scripts may write by name (engine memory table), all
-    translations: appended after the core names, emitted only when used."""
+    translations: appended after the core names, emitted only when used.
+    late: the translations whose manifest says "memory_fields": "late", indexed after
+    every other index (NGPC system, fight): added later, they move no existing index."""
     names = []
     for manifest in manifests().values():
+        if manifest.get("memory_fields") is False:
+            continue        # fields read as constants (writers refused): no memory index, others unchanged
+        if (manifest.get("memory_fields") == "late") != late:
+            continue
         for key in [f["key"] for f in manifest["fields"] if f["cType"] != "define"] + manifest["script_variables"]:
             if key not in names:
                 names.append(key)

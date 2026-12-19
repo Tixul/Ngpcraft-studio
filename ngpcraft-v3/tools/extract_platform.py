@@ -317,8 +317,10 @@ def public_variables(text):
     return sorted(names)
 
 
-def extract():
-    raw = (REFERENCE / SOURCE).read_text(encoding="utf-8")
+def extract(raw=None):
+    """raw: GB Studio's platform.c, or a version an engine plugin patched (translated
+    Collision Ex: tools/translate_collision_ex.py)."""
+    raw = (REFERENCE / SOURCE).read_text(encoding="utf-8") if raw is None else raw
     fields, consts = platform_fields()
     text = re.sub(r"^#(?:include|pragma).*\n", "", raw, flags=re.M)
     text = re.sub(r"\s+(?:OLDCALL\s+)?(?:BANKED|NONBANKED)\b", "", text)

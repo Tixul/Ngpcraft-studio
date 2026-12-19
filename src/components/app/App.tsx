@@ -11,6 +11,7 @@ import SettingsPage from "components/pages/SettingsPage";
 import { DropZone } from "ui/upload/DropZone";
 import projectActions from "store/features/project/projectActions";
 import SoundsPage from "components/pages/SoundsPage";
+import FightersPage from "components/ngpcraft/fighters/FightersPage";
 import LoadingPane from "ui/loading/LoadingPane";
 import styled from "styled-components";
 import { useAppDispatch, useAppSelector } from "store/hooks";
@@ -114,6 +115,7 @@ const App = () => {
           {section === "palettes" && <PalettePage />}
           {section === "dialogue" && <DialoguePage />}
           {section === "settings" && <SettingsPage />}
+          {section === "fighters" && <FightersPage />}
           {draggingOver && <DropZone />}
         </AppContent>
       )}

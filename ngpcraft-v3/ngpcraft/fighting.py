@@ -476,7 +476,8 @@ def compile_fight(project, scene):
     files, pics, palettes, sheets, colors, plates = [], [], [], [], [], []
 
     def sheet_of(sheet_id, at, limit=255):
-        found = sprite_sheets(project, {sheet_id})
+        # Always the PNG's colours (ngpc_sheet native=True below), even in a project in GB Studio colours.
+        found = sprite_sheets(project, {sheet_id}, native=True)
         if sheet_id not in found:
             raise CompileError(f"{at}: unknown sprite sheet {sheet_id!r}")
         raw, image = found[sheet_id]
@@ -667,6 +668,25 @@ def merge_data(texts, values):
             "/* script_engine_init: the engine fields, once at power on */", "void ngc_fighting_boot(void) {",
             *[f"    {key}={value};" for key, value in values.items()], *[f"    {name}=0;" for name in INFO], "}"]
     return "\n".join(out) + "\n"
+
+
+UI_MAP = "static unsigned short ngc_ui_map[1024];"
+
+
+def fight_ram(gbvm_c, data_c):
+    """(gbvm.c, fight_data.c) with the fight's RAM, ngc_fight_ram. A game that draws texts over a second background
+    keeps their map in RAM (2 KiB, gbvm/emit_ui.py): a FIGHTING scene shows no text, so the fight takes that map,
+    and leaves it blank (ngc_fight_stop). Otherwise the fight has its own."""
+    if gbvm_c.count(UI_MAP) == 1:
+        gbvm_c = gbvm_c.replace(UI_MAP, "unsigned short ngc_fight_ram[1024];   /* the map of the texts ; the fight's RAM in a "
+                                        "FIGHTING scene (fighting.fight_ram) */\n#define ngc_ui_map ngc_fight_ram")
+        data_c += ("/* the fight's RAM: the map of the texts (gbvm.c), no text in a fight */\n"
+                   "typedef char fight_ram_fits[sizeof(Fight) <= 2048 ? 1 : -1];\n"
+                   "const unsigned char ngc_fight_wipe=1;\n")
+    else:
+        data_c += ("/* the fight's RAM */\nunsigned short ngc_fight_ram[(sizeof(Fight)+1)/2];\n"
+                   "const unsigned char ngc_fight_wipe=0;\n")
+    return gbvm_c, data_c
 
 
 CONFIG_KEYS = {"fighters", "messages", "hud", "floor"}

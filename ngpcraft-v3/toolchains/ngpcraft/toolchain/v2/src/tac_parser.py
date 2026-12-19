@@ -226,6 +226,7 @@ class Module:
     bitfield_types: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     typedefs: dict[int, int] = field(default_factory=dict)
     qualified_types: dict[int, int] = field(default_factory=dict)
+    const_types: set = field(default_factory=set)
 
 def _split_csv(line: str) -> list[str]:
     out: list[str] = []
@@ -498,6 +499,8 @@ def parse_tac(text: str) -> Module:
                 elif kind in ("v", "c") and len(fields) >= 3 \
                         and fields[2].lstrip("-").isdigit():
                     mod.qualified_types[int(head)] = int(fields[2])
+                    if kind == "c":
+                        mod.const_types.add(int(head))
                 elif kind == "b" and len(fields) >= 5 \
                         and all(f.lstrip("-").isdigit() for f in fields[2:5]):
                     mod.bitfield_types[int(head)] = (

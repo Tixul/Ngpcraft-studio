@@ -1,6 +1,9 @@
 import { ipcRenderer, IpcRendererEvent, webFrame } from "electron";
 import type { NgpcCatalogue } from "shared/lib/ngpcraft/catalogue";
-import type { FighterFile } from "shared/lib/ngpcraft/fighting";
+import type {
+  FighterData,
+  NgpcFightersChanges,
+} from "shared/lib/ngpcraft/fighterData";
 import type {
   NgpcPalettePlan,
   NgpcSpritePalettePlan,
@@ -96,6 +99,8 @@ export type BuildOptions = {
   debugEnabled?: boolean;
   // NgpCraft: in-memory ngpcraft.json (undefined: use the file on disk).
   ngpcraftExtension?: NgpcProjectExtension | null;
+  // NgpCraft: fighters edited and not saved yet (undefined: the files on disk).
+  ngpcraftFighters?: NgpcFightersChanges;
   // NgpCraft: build a ROM that only plays this song (V3 preview-music).
   ngpcMusicPreviewId?: string;
 };
@@ -210,8 +215,10 @@ const APISetup = {
       spriteId: string,
     ): Promise<{ plan: NgpcSpritePalettePlan } | { error: string }> =>
       ipcRenderer.invoke("ngpcraft:sprite-palette-plan", spriteId),
-    listFighters: (): Promise<FighterFile[]> =>
-      ipcRenderer.invoke("ngpcraft:list-fighters"),
+    fighterTemplate: (): Promise<FighterData> =>
+      ipcRenderer.invoke("ngpcraft:fighter-template"),
+    writeFighters: (changes: NgpcFightersChanges): Promise<void> =>
+      ipcRenderer.invoke("ngpcraft:write-fighters", changes),
     toolDefaults: (): Promise<{
       isWindows: boolean;
       v3Path: string;

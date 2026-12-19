@@ -217,6 +217,10 @@ class _CSE:
                     sortie[b] = s
                     change = True
         avant = len(self.cand)
+        if _genv("V2_CSE_TRACE_DISPO"):
+            for b in range(len(blocs)):
+                print(f"[cse_dispo] {self.fn.name} bloc {b} {blocs[b]} pred {sorted(pred[b])} entree",
+                      sorted(str(k) for k in entree_de(b)))
         for b in range(len(blocs)):
             parcourt(b, entree_de(b), True)
         return len(self.cand) != avant
@@ -506,6 +510,9 @@ class _CSE:
             if _icher and index_cher(r) and not issue_d_addr(r) \
                     and not absorbee(r) and not deplacement(r):
                 return True
+            if _genv("V2_CSE_INDEX_2D_PARTAGE") == "1" and _i2d and index_2d(r) \
+                    and not issue_d_addr(r) and not deplacement(r):
+                return True
             return not issue_d_addr(r) and contient_mul(r) \
                 and not absorbee(r) and not deplacement(r)
         for _i in sorted(garde):
@@ -520,9 +527,21 @@ class _CSE:
                 _r = self.racine(self.cand[_i])
                 if isinstance(_q, Quad) and _q.op in ("&", "+", "-", "|", "^", ">>")                         and index_cher(_r) and not issue_d_addr(_r)                         and not absorbee(_r) and not deplacement(_r)                         and not absorbee(_q.re.raw) and not deplacement(_q.re.raw):
                     garde.add(_i)
+        if _genv("V2_CSE_INDEX_2D_PARTAGE") == "1" and _i2d:
+            for _i in cand_tous:
+                if _i in garde:
+                    continue
+                _q = corps[_i]
+                _r = self.racine(self.cand[_i])
+                if isinstance(_q, Quad) and _q.op == "+" and index_2d(_r) \
+                        and not issue_d_addr(_r) and not deplacement(_r):
+                    garde.add(_i)
         if _adr and _genv("V2_CSE_ADRESSE_TRACE"):
             print(f"[cse_adresse] {self.fn.name} : {len(_vues)} racines",
                   [(r, idx_def.get(r)) for r in _vues])
+        if _genv("V2_CSE_TRACE_GARDE"):
+            print(f"[cse_garde] {self.fn.name} retenus", sorted(
+                (i, str(corps[i]), self.racine(self.cand[i])) for i in garde))
         lu_hors = set()
         for i, it in enumerate(corps):
             if i in garde:

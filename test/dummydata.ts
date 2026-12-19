@@ -23,6 +23,10 @@ import { initialState as initialAssetsState } from "../src/store/features/assets
 import { initialState as initialWebTemplatesState } from "../src/store/features/webTemplates/webTemplatesState";
 import { initialState as initialNgpcraftState } from "../src/store/features/ngpcraft/ngpcraftState";
 import {
+  initialState as initialFightersState,
+  initialView as initialFightersView,
+} from "../src/store/features/fighters/fightersState";
+import {
   EngineFieldSchema,
   initialState as initialEngineState,
 } from "../src/store/features/engine/engineState";
@@ -891,6 +895,14 @@ export const dummyRootState: RootState = {
   },
   ngpcraft: {
     ...initialNgpcraftState,
+  },
+  fightersDoc: {
+    past: [],
+    future: [],
+    present: { ...initialFightersState },
+  },
+  fightersView: {
+    ...initialFightersView,
   },
   engine: {
     ...initialEngineState,

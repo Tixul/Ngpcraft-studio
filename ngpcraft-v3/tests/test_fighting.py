@@ -54,6 +54,49 @@ class FightingTests(unittest.TestCase):
             self.assertEqual([p.name for p in (Path(tmp) / "out/src").glob("fight*")], [])
             self.assertNotIn("fight_callback", (Path(tmp) / "out/src/gbvm.c").read_text(encoding="utf-8"))
 
+    def test_a_fight_needs_no_player_sprite(self):
+        """A project made before the FIGHTING type has no default player sprite for it: the fight draws its fighters."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make(Path(tmp) / "p")
+            edit(folder / "project/settings.gbsres", lambda d: d["defaultPlayerSprites"].pop("FIGHTING"))
+            export_project(folder, Path(tmp) / "out")
+            self.assertIn("fight_scenes[1]", (Path(tmp) / "out/src/fight_data.c").read_text(encoding="utf-8"))
+
+    def test_the_bars_never_scroll(self):
+        """The planes panel offers a scrolling second background (1/2 by default): the bars' plane stays still."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make(Path(tmp) / "p")
+            edit(folder / "ngpcraft.json", lambda d: d["resources"][uid("scene", "fight")]["second_background"].update(
+                scroll_x="1/2", scroll_y="1/2", loop_x=True, behind=True))
+            export_project(folder, Path(tmp) / "out")
+            for name in ("scene_actors.c", "scene_stream.c", "gbvm.c"):
+                self.assertEqual((Path(tmp) / "out/src" / name).read_bytes(), (self.out / "src" / name).read_bytes(), name)
+
+    def test_a_project_in_gb_studio_colours(self):
+        """The fight reads its pictures in their own colours whatever the project's colour default (Ville Duel, 18/12:
+        the bars lost their yellow and the fighters were drawn with blank tiles)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make(Path(tmp) / "p")
+            edit(folder / "ngpcraft.json", lambda d: d["ngpc"].pop("default_color"))
+            export_project(folder, Path(tmp) / "out")
+            name = "src/fight_data.c"
+            self.assertEqual((Path(tmp) / "out" / name).read_bytes(), (self.out / name).read_bytes())
+
+    def test_a_shake_elsewhere_leaves_the_fight_its_fast_stream(self):
+        """A shake needs the slow cell by cell stream; it reaches the fight only if the fight's own scripts shake."""
+        shake = dict(command="EVENT_CAMERA_SHAKE", args=dict(units="frames", frames=10, magnitude=dict(type="number", value=2)))
+        counts = []
+        for scenes in (("title",), ("title", "fight")):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = make(Path(tmp) / "p")
+                for name in scenes:
+                    edit(folder / f"project/scenes/{name}/scene.gbsres", lambda d: d["script"].append(
+                        dict(id=uid("event", f"shake {name}"), **shake)))
+                export_project(folder, Path(tmp) / "out")
+                counts.append((Path(tmp) / "out/src/scene_stream.c").read_text(encoding="utf-8").count("ngc_scroll_offset"))
+        self.assertGreater(counts[0], 0)
+        self.assertGreater(counts[1], counts[0])
+
     def test_every_animation_the_engine_asks_for_is_drawn(self):
         called = set()
         for name in ("states.c", "fight.c"):

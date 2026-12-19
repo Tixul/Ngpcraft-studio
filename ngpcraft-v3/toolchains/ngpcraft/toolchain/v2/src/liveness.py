@@ -266,6 +266,56 @@ def compute_liveness(fn: Function, cfg: CFG | None = None,
                 first[v] = p
             last[v] = p
 
+    if __import__("os").environ.get("V2_LIVENESS_LENTE"):
+        _intervalles_lents(fl, first, last, pos, live_before_at, live_after_at, defs_at,
+                           clobbers_at, store_value_at, cmp_a1_at, call_positions, vreg_size)
+        return fl
+    vivants_aux_appels: set = set()
+    for cp in call_positions:
+        vivants_aux_appels |= live_before_at[cp]
+    octet = {}
+    for v in first:
+        octet[v] = (vreg_size(v) == 1) if vreg_size is not None else False
+    interdits: dict = {v: set() for v in first}
+
+    def filtrer(cl: set, v_est_octet: bool) -> set:
+        out = set()
+        for r in cl:
+            if r.endswith("!byte"):
+                if v_est_octet:
+                    out.add(r[:-5])
+            else:
+                out.add(r)
+        return out
+
+    for p2 in range(pos):
+        cl = clobbers_at[p2]
+        if not cl:
+            continue
+        la, dp = live_after_at[p2], defs_at[p2]
+        cmpv = cmp_a1_at.get(p2)
+        f_cache = {}
+        touches = [v for v in la if v not in dp and v != cmpv]
+        sv = store_value_at[p2]
+        if sv is not None and not (sv in la and sv not in dp) and sv in interdits:
+            touches.append(sv)
+        for v in touches:
+            fv = interdits.get(v)
+            if fv is None:
+                continue
+            o = octet[v]
+            f = f_cache.get(o)
+            if f is None:
+                f = f_cache[o] = filtrer(cl, o)
+            fv |= f
+    for v in first:
+        fl.intervals[v] = LiveInterval(vreg=v, start=first[v], end=last[v],
+                                       crosses_call=v in vivants_aux_appels,
+                                       forbidden=interdits[v])
+    return fl
+
+def _intervalles_lents(fl, first, last, pos, live_before_at, live_after_at, defs_at,
+                       clobbers_at, store_value_at, cmp_a1_at, call_positions, vreg_size):
     for v in first:
         s, e = first[v], last[v]
         crosses = any(v in live_before_at[cp] for cp in call_positions)
@@ -293,7 +343,6 @@ def compute_liveness(fn: Function, cfg: CFG | None = None,
                 forbid |= filtrer(clobbers_at[p2])
         fl.intervals[v] = LiveInterval(vreg=v, start=s, end=e,
                                        crosses_call=crosses, forbidden=forbid)
-    return fl
 
 def _dump(fl: FunctionLiveness) -> None:
     print(f"=== liveness {fl.fn_name} (op_count={fl.op_count}) ===")

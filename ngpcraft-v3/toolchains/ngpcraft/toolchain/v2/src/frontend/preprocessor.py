@@ -82,7 +82,12 @@ class Preprocessor:
         self.errors: list[PPError] = []
 
     def process(self, source: str, file: str = "<input>") -> str:
-        return self._process_text(source, file, include_depth=0)
+        out = self._process_text(source, file, include_depth=0)
+        if not os.environ.get("V2_NO_PP_ERREUR_FATALE"):
+            for e in self.errors:
+                if e.msg.startswith(("#include file not found", "#error")):
+                    raise e
+        return out
 
     def process_file(self, path: Path) -> str:
         text = path.read_text(encoding="ascii", errors="replace")
@@ -644,5 +649,5 @@ def preprocess(
     config: Optional[PreprocessorConfig] = None,
 ) -> tuple[str, list[PPError]]:
     pp = Preprocessor(config)
-    output = pp.process(source, file)
+    output = pp._process_text(source, file, include_depth=0)
     return output, pp.errors

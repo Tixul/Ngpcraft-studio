@@ -2,7 +2,7 @@
 import unittest
 
 from ngpcraft.compiler import CompileError
-from ngpcraft.toolchain import save_image_limit
+from ngpcraft.toolchain import fit_save_blocks, save_image_limit
 
 
 class SaveImageLimitTests(unittest.TestCase):
@@ -20,6 +20,19 @@ class SaveImageLimitTests(unittest.TestCase):
         self.assertGreater(0xF8001, save_image_limit(0xF8001)[1])
         with self.assertRaises(CompileError):
             save_image_limit(0x200001)
+
+    def test_an_image_reaching_the_blocks_takes_the_next_chip(self):
+        # Ville Duel (18/12): 519 350 bytes on a 4 Mbit chip reached its blocks at 0x78000; refused before.
+        same, none = fit_save_blocks(b"\x01" * 0x78000)
+        self.assertEqual((len(same), none), (0x78000, None))
+        for size, chip in ((519350, 0x100000), (0xF8001, 0x200000)):
+            with self.subTest(size=size):
+                data, padded = fit_save_blocks(b"\x01" * size)
+                self.assertEqual((len(data), padded), (chip, {"code_bytes": size, "cartridge_mbit": chip >> 17}))
+                self.assertEqual(data[size:], b"\xff" * (chip - size))
+                self.assertLess(size, save_image_limit(len(data))[1])
+        with self.assertRaises(CompileError):
+            fit_save_blocks(b"\x01" * 0x1F8001)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,9 @@ def _forme(mn, ops, k, t=2):
             return True, False, lambda q: f"{base}\t{autre},{q}"
         if k == 0 and _RE_IMM.match(autre or ""):
             return True, True, lambda q: f"{base}\t{q},{autre}"
+        if k == 0 and t == 2 and autre in _R16 \
+                and not _genv("V2_NO_SLOTS_Q_OP"):
+            return True, True, lambda q: f"ld\t@T,{q}\n\t{base}\t@T,{autre}\n\tld\t{q},@T"
         return None
     if base in ("inc", "dec") and t == 1 and len(ops) == 2 and k == 1 \
             and _RE_IMM.match(ops[0]):
@@ -105,6 +108,74 @@ def _forme(mn, ops, k, t=2):
 
 class _Abandon(Exception):
     pass
+
+_XREGS_ADR = ("XWA", "XBC", "XDE", "XHL", "XIX", "XIY", "XIZ")
+
+_FAM16 = {"WA": ("WA", "XWA", "W", "A"), "BC": ("BC", "XBC", "B", "C"),
+          "DE": ("DE", "XDE", "D", "E"), "HL": ("HL", "XHL", "H", "L")}
+_IMPLICITES = {"ldir": "BCDEHL", "lddr": "BCDEHL", "ldi": "BCDEHL", "ldd": "BCDEHL", "ldirw": "BCDEHL",
+               "lddrw": "BCDEHL", "ldiw": "BCDEHL", "lddw": "BCDEHL", "cpir": "BCHLWA", "cpdr": "BCHLWA",
+               "cpi": "BCHLWA", "cpd": "BCHLWA", "cpirw": "BCHLWA", "cpdrw": "BCHLWA", "daa": "WA",
+               "rld": "WA", "rrd": "WA", "mirr": ""}
+
+def _t_mort(lines, i, tr):
+    fam = set(_FAM16[tr])
+    labs = {}
+    for k, l in enumerate(lines):
+        c = l.split(";")[0].strip()
+        if c.endswith(":"):
+            labs[c[:-1].strip()] = k
+    vus, pile, budget = set(), [i + 1], 4000
+    while pile:
+        k = pile.pop()
+        while True:
+            budget -= 1
+            if budget < 0 or k >= len(lines):
+                return False
+            if k in vus:
+                break
+            vus.add(k)
+            corps = lines[k].split(";")[0].strip()
+            if not corps or corps.endswith(":"):
+                k += 1
+                continue
+            if corps.startswith("$"):
+                return False
+            p = corps.split(None, 1)
+            mn = p[0].lower()
+            ops = _ops(p[1]) if len(p) > 1 else []
+            toks = [set(re.findall(r"[A-Z]+", o.upper())) for o in ops]
+            mentions = [bool(t & fam) for t in toks]
+            if mn in ("j", "jr", "jrl", "jp"):
+                if any("(" in o for o in ops):
+                    return False
+                cible = ops[-1] if ops else ""
+                if cible not in labs:
+                    return False
+                if len(ops) == 2:
+                    pile.append(labs[cible])
+                    k += 1
+                    continue
+                k = labs[cible]
+                continue
+            if mn in ("cal", "calr") and len(ops) == 1 and ops[0].startswith("_") and "C9H" not in ops[0].upper() \
+                    and ops[0] not in set((_genv("V2_ASM_PUBLICS", "") or "").split(",")):
+                break
+            if mn == "ret" and not ops and tr != "HL":
+                break
+            if mn.startswith(("cal", "ret", "djnz", "swi", "halt")) or mn in ("reti", "retd", "call"):
+                return False
+            if mn in _IMPLICITES and (not ops or tr[0] in _IMPLICITES[mn]):
+                return False
+            if not any(mentions):
+                if not ops and mn not in ("nop", "ei", "di", "scf", "ccf", "rcf", "zcf"):
+                    return False
+                k += 1
+                continue
+            if mn in ("ld", "lda") and len(ops) == 2 and ops[0].upper() in (tr, "X" + tr) and not mentions[1]:
+                break
+            return False
+    return True
 
 def _delta_xsp(mn, ops):
     if mn in ("push", "pop") and len(ops) == 1:
@@ -129,7 +200,9 @@ def _delta_xsp(mn, ops):
             raise _Abandon(f"lda XSP,{ops[1]}")
         n = int(m.group(2), 16)
         return n if m.group(1) == "-" else -n
-    if any("XSP" in o and not o.startswith("(") and not
+    _ld_xsp = (mn == "ld" and len(ops) == 2 and ops[1] == "XSP" and ops[0] in _XREGS_ADR
+               and not _os_genv.environ.get("V2_NO_CADRE_LD_XSP"))
+    if not _ld_xsp and any("XSP" in o and not o.startswith("(") and not
            (mn == "lda" and re.fullmatch(r"XSP(?:\+0x[0-9a-f]+)?", o)) for o in ops):
         raise _Abandon(f"{mn} {','.join(ops)}")
     return None
@@ -140,7 +213,10 @@ def loger(lines, nom, candidats, cadre, est_isr):
         return lines
     try:
         return _loger(lines, candidats, cadre, nom)
-    except _Abandon:
+    except _Abandon as e:
+        if _genv("V2_SLOTS_Q_TRACE"):
+            import sys
+            sys.stderr.write(f"slots_en_q {nom} : abandon ({e})\n")
         return lines
 
 def _loger(lines, candidats, cadre, nom=""):
@@ -316,9 +392,19 @@ def _loger(lines, candidats, cadre, nom=""):
                 morts |= vises
                 continue
             f = _forme(mn, ops, k, t)
+            if f and f[2] is not None and "@T" in f[2]("Q"):
+                t_ok = next((tr for tr in ("WA", "BC", "DE", "HL")
+                             if not any(tr in o or "X" + tr in o for o in ops)
+                             and _t_mort(lines, _i, tr)), None)
+                f = None if t_ok is None else (
+                    f[0], f[1], (lambda q, g=f[2], tr=t_ok: g(q).replace("@T", tr)))
             acces[p] = (cle, f[0], f[1], f[2], t) if f else \
                 (cle, True, None, None, t)
     vives = cles - morts
+    if _genv("V2_SLOTS_Q_TRACE"):
+        import sys
+        sys.stderr.write(f"slots_en_q {nom} : morts={sorted(morts)} non convertibles="
+                         f"{[ins[p][1] + ' ' + ','.join(ins[p][2]) for p, a in acces.items() if a[3] is None]}\n")
     acces = {p: a for p, a in acces.items() if a[0] in vives}
     if not acces:
         raise _Abandon("aucun emplacement logeable")
@@ -471,10 +557,17 @@ def _loger(lines, candidats, cadre, nom=""):
             continue
         i, _mn, _o, com = ins[p]
         neuf = "\t" + a[3](q_de[toile[p]])
-        try:
-            encode_line(neuf.strip().replace("\t", " "))
-        except Unsupported as e:
-            raise _Abandon(f"encodage {neuf.strip()} : {e}")
+        if "@T" in neuf:
+            t_ok = next((tr for tr in ("WA", "BC", "DE", "HL")
+                         if tr not in _o and "X" + tr not in _o and _t_mort(lines, i, tr)), None)
+            if t_ok is None:
+                raise _Abandon(f"aucun registre mort pour {neuf.strip()}")
+            neuf = neuf.replace("@T", t_ok)
+        for ligne in neuf.split("\n"):
+            try:
+                encode_line(ligne.strip().replace("\t", " "))
+            except Unsupported as e:
+                raise _Abandon(f"encodage {ligne.strip()} : {e}")
         out[i] = neuf + (f"\t{com}" if com else "")
     elargis = []
     if iz and iz[1] == 2 and any(v.startswith("QIZ") for v in q_de.values()):
@@ -554,11 +647,54 @@ def compacter_cadre(lines, nom, cadre, objets=None):
     if not cadre or _coupe(nom, "V2_NO_CADRE_COMPACT"):
         return lines
     try:
-        return _compacter(lines, cadre, objets or ())
+        return _compacter(lines, cadre, objets or (), nom)
     except _Abandon:
         return lines
 
-def _compacter(lines, cadre, objets=()):
+def _rangements_morts(n, succ, haut, ranges, lus_octets, adresses_prises):
+    gen = [set() for _ in range(n)]
+    kill = [set() for _ in range(n)]
+    for p, _i, r in lus_octets:
+        gen[p].update(r)
+    for p, _i, r in ranges:
+        kill[p].update(r)
+    pred = [[] for _ in range(n)]
+    for p in range(n):
+        if haut[p] is not None:
+            for s_ in succ[p]:
+                pred[s_].append(p)
+    vin = [set() for _ in range(n)]
+    travail = [p for p in range(n) if haut[p] is not None]
+    dans = set(travail)
+    while travail:
+        p = travail.pop()
+        dans.discard(p)
+        vout = set().union(*(vin[s_] for s_ in succ[p])) if succ[p] else set()
+        nv = (vout - kill[p]) | gen[p]
+        if nv != vin[p]:
+            vin[p] = nv
+            for q in pred[p]:
+                if q not in dans:
+                    dans.add(q)
+                    travail.append(q)
+    morts = set()
+    for p, i, r in ranges:
+        if haut[p] is None or any(b in adresses_prises for b in r):
+            continue
+        vout = set().union(*(vin[s_] for s_ in succ[p])) if succ[p] else set()
+        if not any(b in vout for b in r):
+            morts.add(i)
+    return morts
+
+def retirer_rangements_morts(lines, nom, cadre, objets=None):
+    if not cadre or _coupe(nom, "V2_NO_CADRE_RANGEMENT_MORT"):
+        return lines
+    try:
+        return _compacter(lines, cadre, objets or (), nom, seulement_morts=True)
+    except _Abandon:
+        return lines
+
+def _compacter(lines, cadre, objets=(), nom="", seulement_morts=False):
     ins, debut_bloc, en_code = [], {}, True
     for i, l in enumerate(lines):
         ms = re.match(r"^\t(\w+)\s+section\b(.*)$", l)
@@ -629,6 +765,7 @@ def _compacter(lines, cadre, objets=()):
     h_av = h0 - cadre
     re_xsp = re.compile(r"(?<![\w-])XSP(?:\+0x([0-9a-f]+))?(?![\w-])")
     utilises = set()
+    ranges, lus_octets, adresses_prises = [], [], set()
     liberations = []
     acces = []
     for p, (i, mn, ops, com) in enumerate(ins):
@@ -660,6 +797,7 @@ def _compacter(lines, cadre, objets=()):
                         if b >= cadre:
                             raise _Abandon("objet à cheval sur le haut du cadre")
                         utilises.add(b)
+                        adresses_prises.add(b)
                     continue
                 if re.search(r"XSP\+0x[0-9a-f]+[+-]", o) or "XSP+" in o and o.count("+") > 1:
                     raise _Abandon("adressage indexé dans le cadre")
@@ -671,6 +809,16 @@ def _compacter(lines, cadre, objets=()):
                     if b >= cadre:
                         raise _Abandon("accès à cheval sur le haut du cadre")
                     utilises.add(b)
+                pur = k == 0 and len(ops) == 2 and mn in ("ld", "ldw", "ldb", "ldl") \
+                    and "(" not in ops[1] and "XSP" not in ops[1]
+                (ranges if pur else lus_octets).append((p, i, range(off, off + t)))
+    morts = _rangements_morts(n, succ, haut, ranges, lus_octets, adresses_prises) \
+        if ranges and not _coupe(nom, "V2_NO_CADRE_RANGEMENT_MORT") else set()
+    if morts:
+        utilises = {b for _p, _i, r in lus_octets for b in r} | adresses_prises \
+            | {b for _p, i, r in ranges if i not in morts for b in r}
+    if seulement_morts:
+        return [l for i, l in enumerate(lines) if i not in morts] if morts else lines
     if not liberations:
         if not _sans_retour(ins, haut) or _coupe("", "V2_NO_CADRE_SANS_RETOUR"):
             raise _Abandon("pas de libération")
@@ -678,10 +826,10 @@ def _compacter(lines, cadre, objets=()):
     neuf = {w: r for r, w in enumerate(mots)}
     c2 = 2 * len(mots)
     if c2 >= cadre:
-        return lines
+        return [l for i, l in enumerate(lines) if i not in morts] if morts else lines
     delta = cadre - c2
     h0n = h0 - delta
-    out = list(lines)
+    out = [None if i in morts else l for i, l in enumerate(lines)]
 
     def alloc(c, signe):
         if c == 0:

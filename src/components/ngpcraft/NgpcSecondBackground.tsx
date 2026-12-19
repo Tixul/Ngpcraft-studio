@@ -23,7 +23,10 @@ import {
   actions as ngpcraftActions,
   setPlaneVisibility,
 } from "store/features/ngpcraft/ngpcraftState";
-import { backgroundSelectors } from "store/features/entities/entitiesSelectors";
+import {
+  backgroundSelectors,
+  sceneSelectors,
+} from "store/features/entities/entitiesSelectors";
 import { BackgroundSelectButton } from "components/forms/BackgroundSelectButton";
 import type { ColorModeSetting } from "shared/lib/resources/types";
 import {
@@ -111,6 +114,10 @@ export const NgpcSecondBackground = ({
 }: NgpcSecondBackgroundProps) => {
   const dispatch = useAppDispatch();
   const second = useSecondBackground(sceneId);
+  // In a fight the second plane is the bars': it never moves (fighting.py).
+  const isFight = useAppSelector(
+    (state) => sceneSelectors.selectById(state, sceneId)?.type === "FIGHTING",
+  );
   const backgrounds = useAppSelector((state) =>
     backgroundSelectors.selectAll(state),
   );
@@ -228,45 +235,53 @@ export const NgpcSecondBackground = ({
               />
             </FormField>
           </FormRow>
-          <FormRow>
-            <RateField
-              name="ngpcSecondScrollX"
-              label={l10n("FIELD_NGPC_SECOND_BG_SCROLL_X")}
-              value={second.scroll_x}
-              options={rateOptions}
-              onChange={(rate) => update({ scroll_x: rate })}
-            />
-            <RateField
-              name="ngpcSecondScrollY"
-              label={l10n("FIELD_NGPC_SECOND_BG_SCROLL_Y")}
-              value={second.scroll_y}
-              options={rateOptions}
-              onChange={(rate) => update({ scroll_y: rate })}
-            />
-          </FormRow>
-          <FormRow>
-            <CheckboxField
-              name="ngpcSecondLoopX"
-              label={l10n("FIELD_NGPC_SECOND_BG_LOOP_X")}
-              checked={!!second.loop_x}
-              onChange={(e) => update({ loop_x: e.currentTarget.checked })}
-            />
-            <CheckboxField
-              name="ngpcSecondLoopY"
-              label={l10n("FIELD_NGPC_SECOND_BG_LOOP_Y")}
-              checked={!!second.loop_y}
-              onChange={(e) => update({ loop_y: e.currentTarget.checked })}
-            />
-          </FormRow>
-          <FormRow>
-            <CheckboxField
-              name="ngpcSecondBehind"
-              label={l10n("FIELD_NGPC_SECOND_BG_BEHIND")}
-              title={l10n("FIELD_NGPC_SECOND_BG_BEHIND_INFO")}
-              checked={!!second.behind}
-              onChange={(e) => update({ behind: e.currentTarget.checked })}
-            />
-          </FormRow>
+          {isFight ? (
+            <FormRow>
+              <FormInfo>{l10n("FIELD_NGPC_SECOND_BG_FIGHT")}</FormInfo>
+            </FormRow>
+          ) : (
+            <>
+              <FormRow>
+                <RateField
+                  name="ngpcSecondScrollX"
+                  label={l10n("FIELD_NGPC_SECOND_BG_SCROLL_X")}
+                  value={second.scroll_x}
+                  options={rateOptions}
+                  onChange={(rate) => update({ scroll_x: rate })}
+                />
+                <RateField
+                  name="ngpcSecondScrollY"
+                  label={l10n("FIELD_NGPC_SECOND_BG_SCROLL_Y")}
+                  value={second.scroll_y}
+                  options={rateOptions}
+                  onChange={(rate) => update({ scroll_y: rate })}
+                />
+              </FormRow>
+              <FormRow>
+                <CheckboxField
+                  name="ngpcSecondLoopX"
+                  label={l10n("FIELD_NGPC_SECOND_BG_LOOP_X")}
+                  checked={!!second.loop_x}
+                  onChange={(e) => update({ loop_x: e.currentTarget.checked })}
+                />
+                <CheckboxField
+                  name="ngpcSecondLoopY"
+                  label={l10n("FIELD_NGPC_SECOND_BG_LOOP_Y")}
+                  checked={!!second.loop_y}
+                  onChange={(e) => update({ loop_y: e.currentTarget.checked })}
+                />
+              </FormRow>
+              <FormRow>
+                <CheckboxField
+                  name="ngpcSecondBehind"
+                  label={l10n("FIELD_NGPC_SECOND_BG_BEHIND")}
+                  title={l10n("FIELD_NGPC_SECOND_BG_BEHIND_INFO")}
+                  checked={!!second.behind}
+                  onChange={(e) => update({ behind: e.currentTarget.checked })}
+                />
+              </FormRow>
+            </>
+          )}
           <FormRow>
             <CheckboxField
               name="ngpcShowScr2"

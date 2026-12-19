@@ -133,7 +133,8 @@ def project_runtime(project, state):
     """The state file this project links: a translated engine plugin replacing
     states/<state>.c (translated.py: Shmup Reloaded for shmup.c), else GB Studio's own."""
     from .translated import runtime as translated_runtime
-    return translated_runtime(project, f"states/{state}.c") or runtime(state)
+    from .collision_ex import runtime as collision_ex_runtime
+    return translated_runtime(project, f"states/{state}.c") or collision_ex_runtime(project, state) or runtime(state)
 
 
 def _sine():
@@ -464,6 +465,9 @@ def _genre_source(project, scene, width_tiles, height_tiles, interactions=None, 
         lines += _adventure_hooks(project, scene, triggers, interactions)
     else:
         lines += _click_hooks(project, scene, triggers, interactions, hits)
+    if "plugin_patch" in data:          # translated Collision Ex: its macros (collision_ex.py)
+        from .collision_ex import state_prelude, support
+        lines += state_prelude(support(project), data["code"], coll=("NGC_COLL_W", "NGC_COLL_H"))
     if state == "adventure":
         lines += data_code_adventure(data, callbacks)
     else:

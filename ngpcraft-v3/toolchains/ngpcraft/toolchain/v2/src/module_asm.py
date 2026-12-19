@@ -133,6 +133,7 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
 
     defs = []
     extern_names = []
+    _extern_ram = []
     def_names = set()
     _claimed = {sc.label for fn in mod.functions for sc in fn.static_consts}
     _SREC_RE = re.compile(r'^\s*(S\d+),"",(\d+),(\d+),(\d+),(\d+),(\d+)\s*$')
@@ -179,6 +180,8 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
         tid, sclass, seg = int(tid), int(sclass), int(seg)
         if sclass == 6:
             extern_names.append(name)
+            if seg == 2 and _type_ram_sur(mod, tid):
+                _extern_ram.append(name)
             i += 1
             continue
         init = []
@@ -234,10 +237,14 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
     helper_externs = []
     for fn, (body, slots, externs) in zip(mod.functions, _selectionner_toutes(mod, tac_text)):
         label = '_' + fn.name
-        code = _code_par_sec.setdefault(_fn_sec.get(fn.name, "f_code"), [])
+        _sec_fn = _fn_sec.get(fn.name, "f_code")
+        code = _code_par_sec.setdefault(_sec_fn, [])
         if label in fn_public:
             code.append(f"\tpublic {label}")
         code.append(f"{label}:")
+        if _sec_fn != "f_code" and not os.environ.get("V2_NO_TABLE_SECTION_COURANTE"):
+            body = [(l[:len(l) - len(l.lstrip())] + f"{_sec_fn} section code large align=1,1")
+                    if l.strip() == "f_code section code large align=1,1" else l for l in body]
         code.extend(body)
         CARTE_SLOTS_TEMPS[label] = slots
         for h in externs:
@@ -250,6 +257,13 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
     out[data_end:data_end] = code
 
     _bss_tous = [d for d in defs if d[2] == 2]
+    if not os.environ.get("V2_NO_BSS_ORDRE_DECLARATION"):
+        _prem = {}
+        for _k, _l in enumerate(lines):
+            _m1 = re.match(r'\s*@?(_\w+|S\d+),"\w*",\d+,\d+,', _l)
+            if _m1:
+                _prem.setdefault(_m1.group(1), _k)
+        _bss_tous.sort(key=lambda d: _prem.get(d[0], 1 << 30))
     for _sn in dict.fromkeys(_sec_of.get(d[0], "f_area") for d in _bss_tous):
         bss = [d for d in _bss_tous if _sec_of.get(d[0], "f_area") == _sn]
         out.append(f"{_sn} section data large align=2,2")
@@ -267,7 +281,48 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
         out.append("\textern large " + ",".join(ext[k:k + 8]))
 
     out.append("\tend")
+    _ram16 = [d[0] for d in _bss_tous if _sec_of.get(d[0], "f_area") == "f_area"]
+    if not os.environ.get("V2_NO_GLOBALES_ABS16_EXTERN"):
+        _ram16 += [n for n in dict.fromkeys(_extern_ram) if n not in def_names]
+    out = _globales_abs16(out, _ram16)
     return "\n".join(out) + "\n"
+
+def _type_ram_sur(mod, tid):
+    t, vus = tid, set()
+    while t not in vus:
+        vus.add(t)
+        if t in getattr(mod, "const_types", ()):
+            return False
+        if t in mod.typedefs:
+            t = mod.typedefs[t]
+        elif t in mod.qualified_types:
+            t = mod.qualified_types[t]
+        elif t in mod.array_types:
+            t = mod.array_types[t][0]
+        else:
+            return True
+    return False
+
+_OPERANDE_SYM = re.compile(r"\((_\w+|S\d+)(\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?\)")
+
+def _globales_abs16(out, ram):
+    if not ram or os.environ.get("V2_GLOBALES_ABS16", "") == "0" or os.environ.get("V2_NO_GLOBALES_ABS16"):
+        return out
+    ram = set(ram)
+
+    def sub(m):
+        if m.group(1) not in ram:
+            return m.group(0)
+        return "(" + m.group(1) + (m.group(2) or "") + ":16)"
+    res = []
+    for l in out:
+        mn = l.split(None, 1)[0].lower() if l.strip() else ""
+        if l.startswith("\t") and "(" in l and not mn.startswith("$") \
+                and mn not in ("db", "dw", "dl", "dsb", "dsw", "dsl", "dd", "dp", "public", "extern"):
+            code, sep, com = l.partition(";")
+            l = _OPERANDE_SYM.sub(sub, code) + sep + com
+        res.append(l)
+    return res
 
 def _translate_init(s: str) -> str:
     if s.startswith(',Z"') or re.match(r',Z\d', s):

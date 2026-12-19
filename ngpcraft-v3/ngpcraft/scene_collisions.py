@@ -42,11 +42,18 @@ class CollisionScript:
     sources: list
 
 
+def plugin_scene_types(project):
+    from .menu_scene import scene_types
+    return scene_types(project)
+
+
 def build_collisions(project):
     b = _Builder(project, load_model())
     scripts = []
     for scene in project.scenes:
-        if scene['type'] not in ACTOR_SCRIPT_SCENE_TYPES or scene['type'] in project.settings['disabledSceneTypeIds']:
+        # menu_scene.py: a translated plugin's scene type runs actor_t.script from its natives.
+        if scene['type'] not in ACTOR_SCRIPT_SCENE_TYPES + tuple(plugin_scene_types(project)) or \
+                scene['type'] in project.settings['disabledSceneTypeIds']:
             continue
         candidates = [(scene, 0, 'scene', b.path_of[scene['id']],
                        [(2,'playerHit1Script'),(4,'playerHit2Script'),(8,'playerHit3Script')])]             if scene['type'] in STATE_SCENE_TYPES else []

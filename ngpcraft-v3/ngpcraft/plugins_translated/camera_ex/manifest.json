@@ -1,0 +1,94 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "camera_ex",
+ "name": "Camera Ex Plugin",
+ "upstream": {
+  "repository": "https://github.com/Mico27/gbs-CameraExPlugin",
+  "commit": "1.0.2",
+  "path": "plugins.gbstudio.dev Mico27/CameraExPlugin/plugin.zip, version 1.0.2 (engine/ only; engineAlt variants for ContinuousScene / ScreenScroll not translated)",
+  "license": "MIT",
+  "copyright": "Mico27",
+  "engine_of_origin": "GB Studio 4.3.x (engine 4.3.0-e1), the V3 core's own"
+ },
+ "engine_files": {
+  "engine/engine.json": "0910034b3c92f8fd3fa075dfa90da5cec7058e37c5b555740f14cd14956f4e79",
+  "engine/include/camera.h.patch": "f7cf7504a0c319372f23da52e18df9141202b859277bfdd42ac8b4bcb2aa0003",
+  "engine/include/camera_ex.h": "bef61f5d8f2c320da735710084513d1b514900a0ad45f2f1496a697fe7e2ba3f",
+  "engine/include/vm_camera_ex.h": "5e1537b6af07a7a3f128c007d5a3e4b8c816cc9b2984492be966a7576bc85372",
+  "engine/src/core/camera.c.patch": "721a79051c84d5cc8c94e9dab9a17faf68936f7f4fec66c1485f67427dc60ee6",
+  "engine/src/core/camera_ex.c": "cfaa90df17cec67c1f90fa1aee4dcbb8aac276fc2adfade83db977c93ba60adb",
+  "engine/src/core/vm_camera_ex.c": "297ec1a8bff33db2d3832db314336a5d2d57314060372c4c1e68397f653e8f2d"
+ },
+ "fields": [
+  {
+   "key": "CAMERA_EX_SMOOTH",
+   "label": "Enable smooth camera transitions",
+   "description": "Compiles the eased camera follow / camera path code. Turn off to save ROM if you only need the extra lock targets.",
+   "group": "Camera Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "CAMERA_EX_MULTI_TARGET",
+   "label": "Enable multiple lock targets",
+   "description": "Compiles the code that locks the camera onto the median position of several actors. Turn off to save ROM if you only ever lock onto a single actor.",
+   "group": "Camera Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "camera_default_smooth_speed",
+   "label": "Default smoothing speed",
+   "description": "How fast the camera catches up with its target. 0 = instant, which is the stock camera behaviour. Re-applied on every scene load.",
+   "group": "Camera Ex",
+   "type": "slider",
+   "cType": "UBYTE",
+   "min": 0,
+   "max": 255,
+   "defaultValue": 0,
+   "editUnits": "subpxVel"
+  },
+  {
+   "key": "camera_default_smooth_mode",
+   "label": "Default smoothing path",
+   "description": "Path the camera takes while catching up with its target. Re-applied on every scene load.",
+   "group": "Camera Ex",
+   "type": "select",
+   "options": [
+    [
+     3,
+     "Direct line"
+    ],
+    [
+     0,
+     "Diagonal"
+    ],
+    [
+     1,
+     "Horizontal first"
+    ],
+    [
+     2,
+     "Vertical first"
+    ]
+   ],
+   "cType": "UBYTE",
+   "defaultValue": 3
+  }
+ ],
+ "memory_fields": false,
+ "script_variables": [],
+ "requires": [],
+ "replaces": {},
+ "natives": [
+  "vm_camera_targets_begin",
+  "vm_camera_target_add",
+  "vm_camera_set_smooth",
+  "vm_camera_set_lock",
+  "camera_move_to_frames"
+ ],
+ "refused_natives": [],
+ "change": "camera.c: camera_update() -> camera_ex_update() (camera_ex.c): follow list of up to 8 actors (index 0 = player when empty), midpoint of the bounding box or average, eased step towards the stock camera's position (camera_step_towards: diagonal, horizontal first, vertical first, direct line), camera_ex_reset in camera_reset (every scene load). vm_camera_ex.c: 4 VM_CALL_NATIVE natives + camera_move_to_frames (VM_INVOKE). Translated in ngpcraft/camera_ex.py on scene_actors.c's ngc_camera_update; an actor index past the scene's actors is ignored (GB Studio: past MAX_ACTORS). Not delivered: wide world, scripts writing camera_default_smooth_speed / mode."
+}

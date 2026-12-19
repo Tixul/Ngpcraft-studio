@@ -229,8 +229,10 @@ def fields(state):
             for f in engine["fields"] if f.get("sceneType") == SCENE_TYPES[state] and "cType" in f]
 
 
-def extract(state):
-    raw = (REFERENCE / SOURCE.format(state)).read_text(encoding="utf-8")
+def extract(state, raw=None):
+    """raw: GB Studio's states/<state>.c, or a version an engine plugin patched
+    (translated Collision Ex: tools/translate_collision_ex.py)."""
+    raw = (REFERENCE / SOURCE.format(state)).read_text(encoding="utf-8") if raw is None else raw
     text = re.sub(r"^#(?:include|pragma).*\n", "", raw, flags=re.M)
     text = re.sub(r"\s+(?:OLDCALL\s+)?(?:BANKED|NONBANKED)\b", "", text)
     pre = []

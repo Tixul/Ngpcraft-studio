@@ -39,7 +39,20 @@ CALL_NATIVES = {'plat_callback_attach':3,'plat_callback_detach':4,
                 # translated CustomProjectile: the removal script (projectile_custom.py).
                 'set_removal_script':10,
                 # ours: the same bodies as the platformer's, for the events of a fight.
-                'fight_callback_attach':11,'fight_callback_detach':12}
+                'fight_callback_attach':11,'fight_callback_detach':12,
+                # translated Camera Ex (camera_ex.py): vm_camera_ex.c.
+                'vm_camera_targets_begin':13,'vm_camera_target_add':14,
+                'vm_camera_set_smooth':15,'vm_camera_set_lock':16,
+                # translated Collision Ex (collision_ex.py): collision_ex.c.
+                'vm_get_tile_collision':17,'vm_assign_player_tile_script':18,
+                # translated Fade Street (fade_street.py): fade_street.c.
+                'set_single_sprite_colour':19,'set_single_bkg_colour':20,'set_all_palettes':21,
+                # translated Menu Scene Type (menu_scene.py): menu_state_system.c, actors_as_option.c,
+                # dynamic_menu_system.c, text_area.c.
+                'setMenuState':22,'prepareMenuState':23,'invokeMenuState':24,'prepareActorMenuState':25,
+                'runActorMenuScript':26,'runActorScript':27,'prepareDynamicMenuStateOptions':28,
+                'prepareDynamicMenuState':29,'finishDynamicMenuState':30,'cancelDynamicMenuState':31,
+                'clearTextArea':32,'drawTextArea':33,'fixTextArea':34}
 
 
 def _runtime(kind):

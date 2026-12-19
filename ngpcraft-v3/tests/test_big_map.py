@@ -60,7 +60,10 @@ class BigMapExportTests(unittest.TestCase):
         src = self.export(1, 1) / "src"
         actors = (src / "scene_actors.c").read_text(encoding="utf-8")
         self.assertIn("unsigned short act_x[", actors)
-        self.assertNotIn("unsigned long", actors)
+        # Positions stay 16-bit; the only 32-bit word allowed is the sprite record address of sprite_fast.
+        for declaration in ("unsigned long act_x[", "unsigned long act_y[", "unsigned long ngc_camera_x;",
+                            "    unsigned long new_x;"):
+            self.assertNotIn(declaration, actors)
         self.assertIn("extern unsigned short ngc_camera_x;", (src / "game.c").read_text(encoding="utf-8"))
 
     def test_wide_game_positions_are_32_bit_and_audit_is_clean(self):

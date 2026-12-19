@@ -18,6 +18,10 @@ import {
   withoutOrphanResources,
 } from "shared/lib/ngpcraft/projectExtension";
 import { dropOrphanResources } from "store/features/ngpcraft/ngpcraftViewActions";
+import {
+  fightersChanges,
+  markFightersSaved,
+} from "store/features/fighters/fightersSaveActions";
 
 let saving = false;
 
@@ -235,6 +239,13 @@ const saveProject = createAsyncThunk<void>(
       if (cleaned.removed.length > 0) {
         thunkApi.dispatch(dropOrphanResources(cleaned.removed));
       }
+      // NgpCraft: the fighters edited since the last save (fighters/*.json).
+      const fighters = state.fightersDoc.present.fighters;
+      const changes = fightersChanges(fighters, state.fightersView.saved);
+      if (changes.write.length > 0 || changes.remove.length > 0) {
+        await API.ngpcraft.writeFighters(changes);
+      }
+      thunkApi.dispatch(markFightersSaved(fighters));
 
       thunkApi.dispatch(setSaveStep("complete"));
     } catch (e) {

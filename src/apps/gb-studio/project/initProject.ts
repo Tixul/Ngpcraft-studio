@@ -15,7 +15,12 @@ import consoleActions from "store/features/console/consoleActions";
 import debuggerActions from "store/features/debugger/debuggerActions";
 import { clampSidebarWidth } from "renderer/lib/window/sidebar";
 import { initKeyBindings } from "renderer/lib/keybindings/keyBindings";
-import { TRACKER_REDO, TRACKER_UNDO } from "consts";
+import {
+  FIGHTERS_REDO,
+  FIGHTERS_UNDO,
+  TRACKER_REDO,
+  TRACKER_UNDO,
+} from "consts";
 import API from "renderer/lib/api";
 import { NavigationSection } from "store/features/navigation/navigationState";
 import { isZoomSection } from "store/features/editor/editorHelpers";
@@ -73,8 +78,13 @@ window.addEventListener("unhandledrejection", (error) => {
   return false;
 });
 
+// NgpCraft: in the Fighters section, undo and redo act on the fighters.
+const inFighters = () => store.getState().navigation.section === "fighters";
+
 const onUndo = () => {
-  if (store.getState().trackerDocument.past.length > 0) {
+  if (inFighters()) {
+    store.dispatch({ type: FIGHTERS_UNDO });
+  } else if (store.getState().trackerDocument.past.length > 0) {
     store.dispatch({ type: TRACKER_UNDO });
   } else {
     store.dispatch(ActionCreators.undo());
@@ -82,7 +92,9 @@ const onUndo = () => {
 };
 
 const onRedo = () => {
-  if (store.getState().trackerDocument.future.length > 0) {
+  if (inFighters()) {
+    store.dispatch({ type: FIGHTERS_REDO });
+  } else if (store.getState().trackerDocument.future.length > 0) {
     store.dispatch({ type: TRACKER_REDO });
   } else {
     store.dispatch(ActionCreators.redo());

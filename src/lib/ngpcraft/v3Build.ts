@@ -36,6 +36,8 @@ import {
   withoutOrphanResources,
 } from "shared/lib/ngpcraft/projectExtension";
 import type { NgpcSceneBudget } from "shared/lib/ngpcraft/sceneBudget";
+import type { NgpcFightersChanges } from "shared/lib/ngpcraft/fighterData";
+import { writeFightersChanges } from "lib/ngpcraft/fighters";
 import {
   getPython,
   getToolchainKind,
@@ -74,6 +76,8 @@ interface V3BuildOptions {
   outputRoot: string;
   // In-memory ngpcraft.json from the editor; replaces the file on disk.
   ngpcraftExtension?: NgpcProjectExtension | null;
+  // Fighters edited in the editor and not saved yet: written in the snapshot.
+  ngpcraftFighters?: NgpcFightersChanges;
   // Debug build (export --debug): event symbols and public VM contexts for
   // the debugger panel (ngpcraft-v3/docs/M7_DEBUG.md).
   debug?: boolean;
@@ -177,6 +181,7 @@ const writeSnapshot = async (
   projectRoot: string,
   snapshotRoot: string,
   ngpcraftExtension: NgpcProjectExtension | null | undefined,
+  ngpcraftFighters: NgpcFightersChanges | undefined,
   warn: (message: string) => void,
 ) => {
   await ensureDir(snapshotRoot);
@@ -217,6 +222,9 @@ const writeSnapshot = async (
       Path.join(snapshotRoot, NGPC_EXTENSION_FILENAME),
       encodeNgpcExtension(extension),
     );
+  }
+  if (ngpcraftFighters) {
+    await writeFightersChanges(snapshotRoot, ngpcraftFighters);
   }
 };
 
@@ -327,6 +335,7 @@ export const buildWithV3 = async (
     projectRoot,
     snapshotRoot,
     options.ngpcraftExtension,
+    options.ngpcraftFighters,
     options.warnings,
   );
 

@@ -1,0 +1,189 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "collision_ex",
+ "name": "Collision Ex Plugin",
+ "upstream": {
+  "repository": "https://github.com/gb-studio-dev/gb-studio-plugins",
+  "commit": "4.3.10",
+  "path": "plugins.gbstudio.dev Mico27/CollisionExPlugin/plugin.zip, version 4.3.10 (engine/ only; engineAlt variants for ContinuousScene / MetaTile / DynamicActor / ScreenScroll not translated)",
+  "license": "MIT",
+  "copyright": "Mico27",
+  "engine_of_origin": "GB Studio 4.3.x (engine 4.3.0-e1), the V3 core's own"
+ },
+ "engine_files": {
+  "engine/engine.json": "ad641c82dfc0b94470cba2bc518f0acf71fecea489e64bd9188e8d866f452a21",
+  "engine/include/collision_ex.h": "fe5d360ae48367c56c15e4a1ac26d5974d891b024a7e82090d51b1898a80f721",
+  "engine/src/collision_ex.c": "b2ba6eae4693308f13f16ad6d1cd884c5f826976a98572c4383d3a140e2961da",
+  "engine/src/states/adventure.c.patch": "1512a2bac1d63dec1f0fff32b25f5c5162fe3701ca2bf8b5948ea2c759e22cda",
+  "engine/src/states/platform.c.patch": "fa2fd142da496bed825fd112caf4cf41d97bda333f14882f8d76de5e4c422f9a",
+  "engine/src/states/pointnclick.c.patch": "4e278dc56941b2e6ab45a28126bb2363489a26ce99ef5a6c3ef5d885af428070",
+  "engine/src/states/shmup.c.patch": "7559e4c1469b6152a7ebbdf5725a7ec4c4c68e14dd6f5fa1a0ea20d9081f4eda",
+  "engine/src/states/topdown.c.patch": "3ed87e2a1162d585d81b6305e70117f6b043949e0ed12341503a2c1f574b90cc"
+ },
+ "fields": [
+  {
+   "key": "COLLISION_EX_ENABLE_PLAYER_OVERRIDE",
+   "label": "Enable player tile collision override",
+   "description": "Compile the 'Player tile collision override' field below, which replaces every tile collision mask the scene type code tests for the player with a fixed value instead of the direction it is moving. Unchecked, every one of those tests compiles exactly as stock does - no mask load, no override, nothing per frame - and the field is ignored. The extra collision tile swatches this plugin adds to the paint palettes do not depend on this setting.",
+   "group": "Collision Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "player_override_tile_collision",
+   "label": "Player tile collision override",
+   "description": "Advanced. Replaces the collision mask the scene type code tests against a tile for the player when non-zero, so 0 means stock collision (tested against the direction it is moving, as normal). Tile bits: 1 top, 2 bottom, 4 left, 8 right; then the 16-112 value space (16 ladder, 32-112 the six slopes) and 128, which no engine code reads. A property bit (16 and up) makes tiles carrying it solid from every direction. A direction bit (1-8) makes the player react to only that one side, from whichever direction it approaches. An empty tile is never solid whatever the value. Change it at runtime with Engine Field Update for temporary effects like a phasing dash or swimming over water tiles.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "min": 0,
+   "max": 255,
+   "defaultValue": 0,
+   "conditions": [
+    {
+     "key": "COLLISION_EX_ENABLE_PLAYER_OVERRIDE",
+     "truthy": true
+    }
+   ]
+  },
+  {
+   "key": "COLLISION_EX_ENABLE_GET_TILE_COLLISION",
+   "label": "Enable event: Get tile collision",
+   "description": "Compile the 'Get tile collision' event, which reads the raw collision byte of a scene tile into a variable. Uncheck to save ROM if no script uses it.",
+   "group": "Collision Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "COLLISION_EX_ENABLE_TILE_COLLISION_EVENT",
+   "label": "Events: Player tile collision",
+   "description": "Compile the four 'Tile ... Collision' slots of 'Attach a Script to a Player Tile Event', fired when a tile stops the player moving that way. Adds one call per blocked player move in every scene type. Uncheck to save ROM if no script listens for it.",
+   "group": "Collision Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "COLLISION_EX_ENABLE_TILE_ENTER_EVENT",
+   "label": "Events: Player tile enter",
+   "description": "Compile the 'Tile Enter' slot of 'Attach a Script to a Player Tile Event', fired when the player moves onto a tile it was not on last frame. Adds one check per frame per scene type. Uncheck to save ROM if no script listens for it.",
+   "group": "Collision Ex",
+   "type": "checkbox",
+   "cType": "define",
+   "defaultValue": 1
+  },
+  {
+   "key": "COLLISION_EX_TILE_ENTER_DETECTION",
+   "label": "Player tile enter detection mode",
+   "description": "Origin point fires the enter event for the single tile under the player position - one comparison per frame. Bounding box fires it for every tile the player collision box covers that it did not cover last frame, so a player wider or taller than one tile reports all of them.",
+   "group": "Collision Ex",
+   "type": "select",
+   "cType": "define",
+   "defaultValue": "COLLISION_EX_ENTER_ORIGIN_POINT",
+   "options": [
+    [
+     "COLLISION_EX_ENTER_ORIGIN_POINT",
+     "Origin point"
+    ],
+    [
+     "COLLISION_EX_ENTER_BOUNDING_BOX",
+     "Bounding box"
+    ]
+   ],
+   "conditions": [
+    {
+     "key": "COLLISION_EX_ENABLE_TILE_ENTER_EVENT",
+     "truthy": true
+    }
+   ]
+  },
+  {
+   "key": "entered_tile_value",
+   "label": "Entered tile collision value",
+   "description": "Collision byte of the tile the player just entered. Set before the 'Tile Enter' script runs.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "entered_tile_x",
+   "label": "Entered tile X",
+   "description": "Tile X coordinate the player just entered.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "entered_tile_y",
+   "label": "Entered tile Y",
+   "description": "Tile Y coordinate the player just entered.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "collided_tile_value",
+   "label": "Collided tile collision value",
+   "description": "Collision byte of the tile that stopped the player. Set before the 'Tile ... Collision' script runs.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "collided_tile_x",
+   "label": "Collided tile X",
+   "description": "Tile X coordinate of the tile that stopped the player.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "collided_tile_y",
+   "label": "Collided tile Y",
+   "description": "Tile Y coordinate of the tile that stopped the player.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  },
+  {
+   "key": "collided_tile_dir",
+   "label": "Collided tile direction",
+   "description": "Direction the player was travelling when it was stopped: 1 down, 2 right, 3 up, 4 left. Matches the slot that fired.",
+   "group": "Collision Ex",
+   "type": "number",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "runtimeOnly": true
+  }
+ ],
+ "memory_fields": "late",
+ "script_variables": [],
+ "requires": [],
+ "replaces": {},
+ "patched_states": {
+  "states/platform.c": "platform_runtime.json",
+  "states/adventure.c": "adventure_runtime.json",
+  "states/shmup.c": "shmup_runtime.json",
+  "states/pointnclick.c": "pointnclick_runtime.json"
+ },
+ "natives": [
+  "vm_get_tile_collision",
+  "vm_assign_player_tile_script"
+ ],
+ "refused_natives": [],
+ "change": "states/platform.c, adventure.c, shmup.c, pointnclick.c and topdown.c: player tile masks through PLAYER_TILE_COL (player_override_tile_collision when non-zero), player tile tests through COLLISION_EX_HIT (Tile Down/Right/Up/Left Collision scripts), COLLISION_EX_INIT at the state's init, COLLISION_EX_UPDATE (Tile Enter, origin point or bounding box) at the start of its update; collision_ex.c: 5 script slots, 8 engine fields, natives vm_get_tile_collision and vm_assign_player_tile_script. Patches applied to GB Studio 4.3.2's states and vendored as the core's (tools/translate_collision_ex.py); macros and collision_ex.c in ngpcraft/collision_ex.py. Not delivered: the wide world; the plugin together with another translation replacing a state it patches (Platformer+, Shmup Reloaded) where that state is used."
+}

@@ -51,7 +51,9 @@ from ..compiler import CompileError
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "gbvm_model.json"
 # Native functions scripts may VM_INVOKE, by index (0 = none).
-NATIVES = {"wait_frames": 1, "camera_shake_frames": 2}
+NATIVES = {"wait_frames": 1, "camera_shake_frames": 2,
+           # translated Camera Ex (camera_ex.py): vm_camera_ex.c camera_move_to_frames.
+           "camera_move_to_frames": 3}
 # Engine C variables scripts may read or write through RPN, by index.
 ENGINE_MEMORY = {"fade_frames_per_step": 1, "camera_settings": 2}
 # Platformer variables (scene_platform.memory_names), indexes after the fixed ones.
@@ -111,6 +113,17 @@ def _fight_memory():
     from ..fighting import FIELDS, INFO
     return {name: max(ENGINE_MEMORY.values()) + 1 + i for i, name in enumerate((*(f["key"] for f in FIELDS), *INFO, "fight_end"))}
 ENGINE_MEMORY.update(_fight_memory())
+# Translated engine plugins added after the fight (manifest "memory_fields": "late", translated.py):
+# after every index again, so no export without them changes.
+def _late_translated_memory():
+    from ..translated import script_variables
+    names = [n for n in script_variables(late=True) if n not in ENGINE_MEMORY]
+    return {name: max(ENGINE_MEMORY.values()) + 1 + i for i, name in enumerate(names)}
+ENGINE_MEMORY.update(_late_translated_memory())
+# GBVM DMG_palette[3]: the translated Fade Street's events write it in a mixed-mode
+# project, in the branch is_CGB skips (fade_street.py). Three indexes reserved, the
+# last ones: the next free index is DMG_palette + 3.
+ENGINE_MEMORY["DMG_palette"] = max(ENGINE_MEMORY.values()) + 1
 # RPN pseudo-macros (vm.i) -> the vm_rpn case they need (vm.h VM_OP_*).
 RPN_MACROS = {".R_INT8": "VM_OP_INT8", ".R_INT16": "VM_OP_INT16", ".R_REF": "VM_OP_REF",
               ".R_REF_IND": "VM_OP_REF_IND", ".R_REF_SET": "VM_OP_REF_SET",
@@ -123,7 +136,8 @@ def load_model():
 
 
 class _Expr:
-    TOKEN = re.compile(r"\s*(\^/\(|\)/|0x[0-9A-Fa-f]+|\d+\$|\d+|'[ -~]'|<<|>>|[.A-Za-z_][A-Za-z0-9_.]*|[-+()|&^*/%~])")
+    # 0b...: sdas (asxxxx) binary constants, written by plugin events (Fade Street's masks).
+    TOKEN = re.compile(r"\s*(\^/\(|\)/|0[bB][01]+\b|0x[0-9A-Fa-f]+|\d+\$|\d+|'[ -~]'|<<|>>|[.A-Za-z_][A-Za-z0-9_.]*|[-+()|&^*/%~])")
     # Binary operators, lowest precedence first (C order).
     LEVELS = (("|",), ("^",), ("&",), ("<<", ">>"), ("+", "-"), ("*", "/", "%"))
 
@@ -197,6 +211,8 @@ class _Expr:
             return self.labels[tok]                 # a data table label (bank address)
         if re.fullmatch(r"0x[0-9A-Fa-f]+", tok):
             return int(tok, 16)
+        if re.fullmatch(r"0[bB][01]+", tok):
+            return int(tok[2:], 2)
         if tok.isdigit():
             return int(tok)
         if re.fullmatch(r"'[ -~]'", tok):
@@ -210,6 +226,12 @@ class _Expr:
 
 def _split_args(text):
     return [a.strip() for a in text.split(",")] if text.strip() else []
+
+
+def _split_blank_args(text):
+    """sdas (asxxxx) macro arguments are separated by commas or blanks; ^/ ... / keeps
+    blanks inside one argument. Plugin events write `VM_CALL_NATIVE b_fn _fn`."""
+    return [a for a in re.findall(r"\^/.*?/|[^\s,]+", text)]
 
 
 def _asciz(text, where):
@@ -446,6 +468,8 @@ def _pass(text, variables, model, labels, base, scenes=None, scripts=None, sprit
         if macro not in model["macros"] and macro not in model["composite_macros"]:
             raise CompileError(f"{where}: unknown macro {macro}")
         params = (model["macros"].get(macro) or model["composite_macros"][macro])["params"]
+        if len(args) != len(params) and len(_split_blank_args(m[2] or "")) == len(params):
+            args = _split_blank_args(m[2] or "")
         if len(args) != len(params):
             raise CompileError(f"{where}: {macro} takes {len(params)} arguments, got {len(args)}")
         asm.macro(macro, [_Expr(a, symbols, f"{where}: {macro} {p}", labels).value() for p, a in zip(params, args)],

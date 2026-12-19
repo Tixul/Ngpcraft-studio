@@ -133,6 +133,10 @@ def background_source(project, scene):
     # on the NGPC that is its native colour mode (docs/M7_NATIVE_COLOR.md).
     # A mono project ignores autoColor, as GB Studio does.
     auto = bool(bg.get("autoColor")) and project.settings.get("colorMode") != "mono"
+    # A fight (no GB Studio equivalent) draws its stage and its bars in the PNG's colours, as it does its sprites
+    # (fighting.py): GB palettes would lose the colours of the bars. Only in this scene: the same picture keeps the
+    # project's colours elsewhere.
+    auto = auto or (scene.get("type") == "FIGHTING" and project.settings.get("colorMode") != "mono")
     if is_native(project, bg["id"]) or auto:
         # paletteIds and tileColors are GB Studio's colours: ignored.
         width, height, rgba = read_png(project.root / PurePosixPath(rel).with_suffix(""))
@@ -170,23 +174,24 @@ def background_source(project, scene):
     return BackgroundSource(width, height, tuple(out), bytes(indices), attrs, rel)
 
 
-def sprite_sheets(project, selected=None):
-    """{sheet id: (sheet resource, indexed image)} (readFileToIndexedImage + spriteDataIndexFn)."""
+def sprite_sheets(project, selected=None, native=None):
+    """{sheet id: (sheet resource, indexed image)} (readFileToIndexedImage + spriteDataIndexFn).
+    native: True reads every sheet in native colours whatever its setting (the fight's sheets); None follows it."""
     out = {}
     for rel, sheet in project.by_type["sprite"]:
         if selected is not None and sheet["id"] not in selected:
             continue
-        out[sheet["id"]] = (sheet, sheet_image(project, rel, sheet))
+        out[sheet["id"]] = (sheet, sheet_image(project, rel, sheet, native))
     return out
 
 
-def sheet_image(project, rel, sheet):
+def sheet_image(project, rel, sheet, native=None):
     """The indexed image of a sheet: GB Studio indices, or native colours
-    (sprites.native_index) for an ngpc_color "native" sheet."""
+    (sprites.native_index) for an ngpc_color "native" sheet, or when `native` asks for them."""
     from .native_color import is_native
     from .sprites import native_index
     width, height, rgba = read_png(project.root / PurePosixPath(rel).with_suffix(""))
-    index = native_index if is_native(project, sheet["id"]) else sprite_index
+    index = native_index if (is_native(project, sheet["id"]) if native is None else native) else sprite_index
     return Indexed(width, height, [index(*p) for p in rgba])
 
 

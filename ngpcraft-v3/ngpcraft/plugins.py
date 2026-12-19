@@ -90,9 +90,8 @@ def _sub_script(b, kind, script=None, symbol=None, extra=None, *_):
     """scriptBuilderBase.ts _compileSubScript(type, script, inputSymbol, options): compiled by
     V3 so the script lands in V3's additionalScripts (GB Studio's own would stay in Node)."""
     from .gbvm.custom_events import compile_sub_script
-    if not isinstance(kind, str) or kind == "custom":
-        raise CompileError("event plugin: _compileSubScript of type custom is not offered (V3 compiles "
-                           "custom scripts itself)")
+    if not isinstance(kind, str):
+        raise CompileError(f"event plugin: _compileSubScript of type {kind!r}")
     script = script if isinstance(script, list) else []
     where = f"{b.source}.{kind}" if b.source else f"{kind} script"
     return compile_sub_script(b, kind, script, symbol if isinstance(symbol, str) and symbol else None,
@@ -190,6 +189,9 @@ class PluginBridge:
             raise CompileError(f"plugin bridge: unexpected start {loaded}")
         self.events = loaded["events"]
         self.events_by_id = {e["id"]: e for e in self.events if "id" in e}
+        # {event id: reason}: events of a translated engine plugin that V3 does not deliver
+        # (manifest "refused_events", set by pipeline._with_plugins): refused before compile.
+        self.refused = {}
 
     # -- transport ----------------------------------------------------------
     def _send(self, message):
@@ -306,10 +308,12 @@ class PluginBridge:
 
     def compile(self, command, event, builder):
         """The plugin event's compile(input, helpers) on `builder` (compileEventsWithScriptBuilder)."""
+        if command in self.refused:
+            raise CompileError(self.refused[command])
         outer, self.builder = self.builder, builder
         try:
-            options = {k: _json(v) for k, v in builder.options.items()
-                       if k not in _HOST_OPTIONS and not callable(v)}
+            options = _gbstudio_options({k: _json(v) for k, v in builder.options.items()
+                                         if k not in _HOST_OPTIONS and not callable(v)})
             self._send({"op": "compile", "id": command,
                         "input": _json({**(event.get("args") or {}), **(event.get("children") or {})}),
                         "event": _json(event), "options": options, "state": self._state()})
@@ -335,6 +339,35 @@ class PluginBridge:
         if "error" in m:
             raise CompileError(f"GB Studio: {m['error']}")
         return m["text"]
+
+    def assets(self):
+        """{file name: text} the plugins wrote with writeAsset during this export."""
+        self._send({"op": "assets"})
+        m = self._receive()
+        if m.get("op") != "assets":
+            raise CompileError(f"plugin bridge: unexpected reply {m.get('op')} (an editor older than this V3?)")
+        return m["files"]
+
+
+def _gbstudio_options(options):
+    """ScriptBuilderOptions as GB Studio hands them to a plugin's compile: `palettes`
+    is the project's Palette list ({id, name, colors}; the V3 builder keeps a map);
+    `scene` is compileData's precompiled scene, whose `background` carries autoColor
+    (an automatic background has autoPalettes there; the V3 draws it in native
+    colours, so none are given and an event reading them fails)."""
+    if options.get("paletteList") is not None:
+        options["palettes"] = options["paletteList"]
+    scene, autos = options.get("scene"), options.get("backgroundAuto") or {}
+    if isinstance(scene, dict) and "background" not in scene and scene.get("backgroundId") in autos:
+        options["scene"] = {**scene, "background": {"id": scene["backgroundId"],
+                                                    "autoColor": autos[scene["backgroundId"]]}}
+    scene = options.get("scene")
+    if isinstance(scene, dict) and isinstance(scene.get("collisions"), str):
+        # loadProjectData decompresses them (decompress8bitNumberString): numbers.
+        from .scene_assets import decompress_tile_colors
+        options["scene"] = {**scene, "collisions": decompress_tile_colors(
+            scene["collisions"], f"scene {scene.get('name')}", "collisions")}
+    return options
 
 
 def load(root):

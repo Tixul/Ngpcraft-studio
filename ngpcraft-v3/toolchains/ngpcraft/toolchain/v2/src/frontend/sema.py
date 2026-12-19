@@ -497,7 +497,10 @@ class Sema:
             for x in e.values:
                 self._visit_expr(x)
         elif isinstance(e, Call):
-            self._visit_expr(e.func)
+            if isinstance(e.func, Identifier):
+                self._resolve_identifier(e.func, appel=True)
+            else:
+                self._visit_expr(e.func)
             for arg in e.args:
                 self._visit_expr(arg)
         elif isinstance(e, MemberAccess):
@@ -518,8 +521,10 @@ class Sema:
         else:
             self._warn(f"unhandled expr type {type(e).__name__}", e.line, e.col)
 
-    def _resolve_identifier(self, e: Identifier) -> None:
+    def _resolve_identifier(self, e: Identifier, appel: bool = False) -> None:
         sym = self.symtab.lookup(e.name)
+        if sym is None and not appel and not os.environ.get("V2_NO_IDENT_NON_DECLARE"):
+            raise SymbolError(f"'{e.name}' non déclaré (undeclared identifier)", e.line, e.col)
         if sym is None:
             self._warn(f"implicit declaration of '{e.name}'", e.line, e.col)
             try:

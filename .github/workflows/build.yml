@@ -178,9 +178,21 @@ jobs:
             --title "NgpCraft Studio (nightly)" \
             --notes "Automatic build of the ngpcraft branch, commit $GITHUB_SHA. Unsigned; the Toshiba TLCS-900 toolchain is not included (Preferences → NgpCraft)."
 
+      # Its text: RELEASE_NOTES.md at the root, written for the users before the tag is pushed
+      # (a release without text is announced empty by the sites that follow releases).
+      # Fetched on every release run, the nightly too: a missing file shows before a tag is spent.
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          sparse-checkout: RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
+
+      - name: Release notes present
+        run: test -s source/RELEASE_NOTES.md && head -n 3 source/RELEASE_NOTES.md
+
       - name: Versioned release (tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           gh release create "$GITHUB_REF_NAME" release/* \
             --title "NgpCraft Studio $GITHUB_REF_NAME" \
-            --generate-notes
+            --notes-file source/RELEASE_NOTES.md

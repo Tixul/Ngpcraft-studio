@@ -5,10 +5,9 @@
  * (shared/lib/ngpcraft/fighting.ts). Who fights, the levels, the time and the
  * rounds are engine fields, shown by the gear next to the scene type.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import styled from "styled-components";
 import { SingleValue } from "react-select";
-import API from "renderer/lib/api";
 import l10n, { L10NKey } from "shared/lib/lang/l10n";
 import { useAppDispatch, useAppSelector } from "store/hooks";
 import { actions as ngpcraftActions } from "store/features/ngpcraft/ngpcraftState";
@@ -18,6 +17,7 @@ import {
   DEFAULT_HUD,
   FLOOR_DEFAULT,
   FLOOR_MARGIN,
+  STAGE_MIN,
   FighterFile,
   FightingSetting,
   HUD_COLUMNS,
@@ -222,27 +222,29 @@ export const NgpcFighting = ({ sceneId }: NgpcFightingProps) => {
     const scene = sceneSelectors.selectById(state, sceneId);
     return !!scene && scene.actors.length + scene.triggers.length > 0;
   });
-  const floorMax = useAppSelector((state) =>
-    Math.max(
-      FLOOR_DEFAULT,
-      (sceneSelectors.selectById(state, sceneId)?.height ?? 0) * 8 -
-        FLOOR_MARGIN,
-    ),
+  const sceneWidth = useAppSelector(
+    (state) => (sceneSelectors.selectById(state, sceneId)?.width ?? 0) * 8,
   );
+  const sceneHeight = useAppSelector(
+    (state) => (sceneSelectors.selectById(state, sceneId)?.height ?? 0) * 8,
+  );
+  // The V3 wants a background of 160x160 at least; the floor goes lower
+  // only when the background is taller than that.
+  const stageTooSmall = sceneWidth < STAGE_MIN || sceneHeight < STAGE_MIN;
+  const floorMax = Math.max(FLOOR_DEFAULT, sceneHeight - FLOOR_MARGIN);
   const setting = isFightingSetting(stored) ? stored : EMPTY;
-  const [files, setFiles] = useState<FighterFile[] | undefined>();
-
-  useEffect(() => {
-    let live = true;
-    void API.ngpcraft.listFighters().then((found) => {
-      if (live) {
-        setFiles(found);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, [sceneId]);
+  // The fighters of the project, as the Fighters section edits them.
+  const loadedFighters = useAppSelector(
+    (state) => state.fightersDoc.present.fighters,
+  );
+  const files: FighterFile[] = useMemo(
+    () =>
+      loadedFighters.map(({ path, data }) => ({
+        path,
+        name: String(data.name || path.replace(/^.*\/|\.json$/g, "")),
+      })),
+    [loadedFighters],
+  );
 
   const save = useCallback(
     (value: FightingSetting) => {
@@ -277,6 +279,16 @@ export const NgpcFighting = ({ sceneId }: NgpcFightingProps) => {
       {hasActors && (
         <FormRow>
           <Alert variant="warning">{l10n("FIELD_NGPC_FIGHT_ACTORS")}</Alert>
+        </FormRow>
+      )}
+      {stageTooSmall && (
+        <FormRow>
+          <Alert variant="warning">
+            {l10n("FIELD_NGPC_FIGHT_SMALL_STAGE", {
+              width: sceneWidth,
+              height: sceneHeight,
+            })}
+          </Alert>
         </FormRow>
       )}
       {!second && (
@@ -384,26 +396,33 @@ export const NgpcFighting = ({ sceneId }: NgpcFightingProps) => {
         </FormField>
       </FormRow>
       <FormRow>
-        <FormField
-          name="ngpcFightFloor"
-          label={l10n("FIELD_NGPC_FIGHT_FLOOR")}
-        >
-          <SliderField
-            name="ngpcFightFloor"
-            value={setting.floor}
-            placeholder={FLOOR_DEFAULT}
-            min={FLOOR_DEFAULT}
-            max={floorMax}
-            onChange={(floor) => {
-              const next = { ...setting };
-              if (floor === undefined || floor === FLOOR_DEFAULT) {
-                delete next.floor;
-              } else {
-                next.floor = Math.round(floor);
-              }
-              save(next);
-            }}
-          />
+        <FormField name="ngpcFightFloor" label={l10n("FIELD_NGPC_FIGHT_FLOOR")}>
+          {floorMax > FLOOR_DEFAULT ? (
+            <SliderField
+              name="ngpcFightFloor"
+              value={setting.floor}
+              placeholder={FLOOR_DEFAULT}
+              min={FLOOR_DEFAULT}
+              max={floorMax}
+              onChange={(floor) => {
+                const next = { ...setting };
+                if (floor === undefined || floor === FLOOR_DEFAULT) {
+                  delete next.floor;
+                } else {
+                  next.floor = Math.round(floor);
+                }
+                save(next);
+              }}
+            />
+          ) : (
+            // No other line fits in this background: nothing to choose.
+            <Input
+              id="ngpcFightFloor"
+              value={setting.floor ?? FLOOR_DEFAULT}
+              disabled
+              readOnly
+            />
+          )}
         </FormField>
       </FormRow>
       <FormRow>

@@ -29,18 +29,25 @@ def slot_of(value):
     return (value - SYMBOL_BASE) >> 2, (value - SYMBOL_BASE) & 3
 
 
+def _mask(text):
+    """A constant mask: decimal, or sdas binary (0b..., written by plugin events)."""
+    if re.fullmatch(r"0[bB][01]+", text):
+        return int(text[2:], 2)
+    return int(text) if re.fullmatch(r"\d+", text) else None
+
+
 def changed_slots(texts, where):
     """Background slots the VM_LOAD_PALETTE of these assembled scripts write."""
     slots = set()
     for match in LOAD.finditer("\n".join(texts)):
         mask, options = match[1].strip(), match[2].strip()
-        if not re.fullmatch(r"\d+", mask):
+        if _mask(mask) is None:
             raise CompileError(f"{where}: VM_LOAD_PALETTE {mask}, {options}: only constant masks are delivered")
         if ".PALETTE_SPRITE" in options:
             continue            # sprite palettes map one to one: no identity packing (handler_source)
         if ".PALETTE_BKG" not in options:
             raise CompileError(f"{where}: VM_LOAD_PALETTE {mask}, {options}: no palette type")
-        slots |= {i for i in range(8) if int(mask) >> i & 1}
+        slots |= {i for i in range(8) if _mask(mask) >> i & 1}
     return frozenset(slots)
 
 
@@ -52,9 +59,9 @@ def changed_sprite_slots(texts, where):
         mask, options = match[1].strip(), match[2].strip()
         if ".PALETTE_SPRITE" not in options:
             continue
-        if not re.fullmatch(r"\d+", mask):
+        if _mask(mask) is None:
             raise CompileError(f"{where}: VM_LOAD_PALETTE {mask}, {options}: only constant masks are delivered")
-        slots |= {i for i in range(8) if int(mask) >> i & 1}
+        slots |= {i for i in range(8) if _mask(mask) >> i & 1}
     return frozenset(slots)
 
 

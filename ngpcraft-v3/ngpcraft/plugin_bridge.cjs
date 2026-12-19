@@ -15,7 +15,8 @@
 // while they wait (callbacks given by a plugin, plugin events inside branches).
 //   Python -> Node: load {files, methods}, compile {id, input, event, options, state},
 //                   invoke {fn, args, state}, reply {value, state} | {error, state}, quit,
-//                   oracle {events, options, lock} (tests: GB Studio alone) -> oracle {text} | {error}
+//                   oracle {events, options, lock} (tests: GB Studio alone) -> oracle {text} | {error},
+//                   assets -> assets {files} (writeAsset of the whole export)
 //   Node -> Python: loaded {events}, call {name, args, state}, compileEvents {events, state},
 //                   done {state} | failed {message, state}, returned {value, state} | threw {message, state}
 // Values: JS undefined is {"__undef__": 1}; a function is {"__fn__": id}.
@@ -90,6 +91,10 @@ const decode = (value) => {
 const STATE = ['output', 'dependencies', 'nextLabel', 'labelLookup', 'localsLookup', 'localsSize',
                'stackPtr', 'labelStackSize', 'headers', 'dataTables', 'actorIndex'];
 let current = null;                     // the GB Studio ScriptBuilder of the running compile
+// compileData.ts: one compiledAssetsCache and one additionalOutput (writeAsset) for the
+// whole build; the bridge lives for one export, so they are the bridge's.
+const compiledAssetsCache = {};
+const additionalOutput = {};
 let warnings = [];                      // options.warnings(msg) of GB Studio, handed to V3
 const stateOf = (sb) => {
   if (!sb) return null;
@@ -132,6 +137,8 @@ const newBuilder = (options) => {
   const argLookup = options.argLookup || {actor: {}, variable: {}};
   const sb = new ScriptBuilder([], {
     ...options,
+    compiledAssetsCache,
+    additionalOutput,
     argLookup: {actor: new Map(Object.entries(argLookup.actor || {})),
                 variable: new Map(Object.entries(argLookup.variable || {}))},
     scriptEventHandlers: {},
@@ -209,6 +216,9 @@ const serve = (m) => {
     } catch (e) {
       send({op: 'oracle', error: String(e && e.message || e)});
     }
+  } else if (m.op === 'assets') {
+    // The files the plugins wrote (writeAsset), last write of each name.
+    send({op: 'assets', files: Object.fromEntries(Object.entries(additionalOutput).map(([k, v]) => [k, v.data]))});
   } else if (m.op === 'quit') {
     process.exit(0);
   } else {

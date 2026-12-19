@@ -780,6 +780,13 @@ def _coalesce_groups(fn: Function, fl: FunctionLiveness,
                 size_mismatch = (s1 is not None and s2 is not None
                                  and s1 != s2
                                  and not (s2 == 4 and s1 == 2))
+                if not size_mismatch and s2 == 4 and s1 == 2 \
+                        and _genv("V2_RETRECI_TRAVERSANT_SEPARE") == "1":
+                    _iva1 = fl.intervals.get(it.a1.raw)
+                    _iva2 = fl.intervals.get(it.a2.raw)
+                    if _iva1 is not None and _iva1.crosses_call \
+                            and _iva2 is not None and not _iva2.crosses_call:
+                        size_mismatch = True
                 local_corrupt = False
                 if it.a2.kind == OperandKind.LOCAL \
                         and it.a1.kind == OperandKind.TEMP \
@@ -857,6 +864,11 @@ def find_scaled_addr_chains(cfg) -> list[ScaledChain]:
 
     imm = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW)
     chains: list[ScaledChain] = []
+    _lecteurs: dict = {}
+    for _bb in cfg.blocks:
+        for _it in _bb.items:
+            for _v in quad_use_def(_it)[0]:
+                _lecteurs.setdefault(_v, []).append(id(_it))
     for q in quads:
         if q.op != "+" or q.re is None or q.re.kind != OperandKind.TEMP:
             continue
@@ -916,10 +928,7 @@ def find_scaled_addr_chains(cfg) -> list[ScaledChain]:
                 break
             if not _genv("V2_NO_ECHELLE_LECTEUR_EXT"):
                 _inter = chain_temps - {q.re.raw}
-                if any(v in _inter
-                       for bb in cfg.blocks for it in bb.items
-                       if id(it) not in skip
-                       for v in quad_use_def(it)[0]):
+                if any(i not in skip for v in _inter for i in _lecteurs.get(v, ())):
                     break
             chains.append(ScaledChain(
                 base_add=q, skip=skip, idx_op=idx_op, size=size,
@@ -965,6 +974,72 @@ def _call_crossing_arg_params(fn: Function, fl: FunctionLiveness, mod) -> set:
         if type_size(t) == 2:
             out.add(v)
     return out
+
+def _chevauche(a, b) -> bool:
+    return not (a.end < b.start or b.end < a.start)
+
+def _poids_vregs(fl) -> "collections.Counter":
+    items = [it for bb in fl.cfg.blocks for it in bb.items]
+    pos_lab = {}
+    for p, it in enumerate(items):
+        if type(it).__name__ == "Label":
+            pos_lab[it.target] = p
+    prof = [0] * len(items)
+    for p, it in enumerate(items):
+        if isinstance(it, Branch) and pos_lab.get(it.target, p + 1) <= p:
+            for k in range(pos_lab[it.target], p + 1):
+                prof[k] += 1
+    poids = collections.Counter()
+    for p, it in enumerate(items):
+        try:
+            u, d = quad_use_def(it)
+        except Exception:
+            continue
+        w = 8 ** min(prof[p], 4)
+        for v in set(u) | set(d):
+            poids[v] += w
+    return poids
+
+def _iz_par_poids(fn, fl, group_iv, group_members, taille=None) -> set:
+    items = [it for bb in fl.cfg.blocks for it in bb.items]
+    pos_lab = {}
+    for p, it in enumerate(items):
+        if type(it).__name__ == "Label":
+            pos_lab[it.target] = p
+    prof = [0] * len(items)
+    for p, it in enumerate(items):
+        if isinstance(it, Branch) and pos_lab.get(it.target, p + 1) <= p:
+            for k in range(pos_lab[it.target], p + 1):
+                prof[k] += 1
+    poids = collections.Counter()
+    for p, it in enumerate(items):
+        try:
+            u, d = quad_use_def(it)
+        except Exception:
+            continue
+        w = 8 ** min(prof[p], 4)
+        for v in set(u) | set(d):
+            poids[v] += w
+    cand, larges = [], []
+    for lead, iv in group_iv.items():
+        membres = group_members.get(lead, [lead])
+        if not any(fl.intervals.get(m) is not None and fl.intervals[m].crosses_call for m in membres):
+            continue
+        if taille is not None and any((taille(m) or 0) >= 4 for m in membres):
+            larges.append(lead)
+        cand.append((sum(poids[m] for m in membres), iv.start, lead))
+    tous = [g for _w, _s, g in cand]
+
+    def _ordre(g):
+        return (group_iv[g].start, group_iv[g].end)
+    proteges = [g for g in larges
+                if not any(_ordre(h) < _ordre(g) and _chevauche(group_iv[g], group_iv[h]) for h in tous if h != g)]
+    cand.sort(key=lambda x: (-x[0], x[1]))
+    gardes: set = set(proteges)
+    for _w, _s, lead in cand:
+        if not any(_chevauche(group_iv[lead], group_iv[g]) for g in gardes):
+            gardes.add(lead)
+    return gardes
 
 def allocate(fn: Function, fl: FunctionLiveness | None = None,
              mod=None, use_graph_coloring: bool = False,
@@ -1179,14 +1254,16 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
             return type_size(tid)
         return None
     _local_sz = {f"I{l.index}": (_resolve_sz(l.type_) or 0) for l in fn.locals}
+    import os as _os_borne
     _addr_taken = {
         it.a1.raw
         for bb in fl.cfg.blocks for it in bb.items
         if isinstance(it, Quad) and it.op == "ADDR"
         and it.a1 is not None and it.a1.kind == OperandKind.LOCAL
     }
+    _borne_adr = 2 if _os_borne.environ.get("V2_NO_ADRESSE_LOCAL_32") else 4
     _addr_taken = {v for v in _addr_taken
-                   if v in fl.intervals and 0 < _local_sz.get(v, 0) <= 2}
+                   if v in fl.intervals and 0 < _local_sz.get(v, 0) <= _borne_adr}
     for _v in _addr_taken:
         alloc.spilled.add(_v)
     import os as _os_ag
@@ -1271,6 +1348,12 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
     call_results_4b = {v for v in _call_result_vregs(fn)
                        if _vreg_size_for_pref(v) == 4}
 
+    _coupe_iz = _genv("V2_NO_IZ_POIDS", "")
+    _coupe_iz = _genv("V2_IZ_POIDS") != "1" or _coupe_iz == "1" \
+        or (bool(_coupe_iz) and (fn.name in _coupe_iz.split(",") or fn.name.lstrip("_") in _coupe_iz.split(",")))
+    _iz_reserves = _iz_par_poids(fn, fl, group_iv, group_members, _vreg_size_for_pref) \
+        if not _coupe_iz else set()
+
     def group_pref(lead: str) -> list[str]:
         out: list[str] = []
         members = group_members.get(lead, [lead])
@@ -1290,6 +1373,9 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
                 return []
             return ["HL"]
         if crosses:
+            if _iz_reserves and lead not in _iz_reserves and lead in group_iv and any(
+                    _chevauche(group_iv[lead], group_iv[g]) for g in _iz_reserves):
+                return []
             return [r for r in CALLEE_SAVED
                     if r not in forbid and not (has_u8 and r in ("IX", "IY"))]
         for m in members:
@@ -1305,6 +1391,9 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
                 out.append(r)
         return out
 
+    _evincer = _genv("V2_EVINCER_POIDS") == "1" and not _genv("V2_NO_EVINCER_POIDS")
+    _poids = _poids_vregs(fl) if _evincer else None
+    _sans_eviction = set(promoted) | set(rematerializable) if _evincer else set()
     for iv in to_alloc:
         expire(iv.start)
         chosen = None
@@ -1313,6 +1402,32 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
             if r in free:
                 chosen = r
                 break
+        if chosen is None and _evincer:
+            _members_cur = group_members.get(iv.vreg, [iv.vreg])
+            _w_cur = sum(_poids[m] for m in _members_cur)
+            _best = None
+            for a in active:
+                r_a = reg_of.get(a.vreg)
+                if r_a is None or r_a not in _prefs or a.end <= iv.end:
+                    continue
+                _ma = group_members.get(a.vreg, [a.vreg])
+                if any(m in call_results_4b or m in _sans_eviction for m in _ma):
+                    continue
+                _w_a = sum(_poids[m] for m in _ma)
+                if _w_a >= _w_cur:
+                    continue
+                cle = (_w_a, _prefs.index(r_a))
+                if _best is None or cle < _best[0]:
+                    _best = (cle, a, r_a, _ma)
+            if _best is not None:
+                _cle, a, r_a, _ma = _best
+                active.remove(a)
+                del reg_of[a.vreg]
+                for m in _ma:
+                    alloc.mapping.pop(m, None)
+                    alloc.spilled.add(m)
+                free.add(r_a)
+                chosen = r_a
         if chosen is None:
             for m in group_members.get(iv.vreg, [iv.vreg]):
                 alloc.spilled.add(m)
@@ -1325,6 +1440,39 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
             alloc.mapping[m] = chosen
         if chosen in CALLEE_SAVED and chosen not in alloc.callee_saved_used:
             alloc.callee_saved_used.append(chosen)
+
+    if _evincer:
+        alloc.callee_saved_used = [r for r in alloc.callee_saved_used if r in set(alloc.mapping.values())]
+
+    if _genv("V2_DETACHE_TEMP_PILE") == "1" and not _genv("V2_NO_DETACHE_TEMP_PILE"):
+        _defs_const: dict = {}
+        for _bb in fl.cfg.blocks:
+            for _it in _bb.items:
+                if not isinstance(_it, Quad):
+                    continue
+                if _it.op == "=" and _it.a1 is not None and _it.a1.kind == OperandKind.TEMP:
+                    _k = _it.a2 is not None and _it.a2.kind.name.startswith("IMM")
+                    _defs_const[_it.a1.raw] = _defs_const.get(_it.a1.raw, True) and _k
+                elif _it.re is not None and _it.re.kind == OperandKind.TEMP:
+                    _defs_const[_it.re.raw] = False
+        for lead, members in list(group_members.items()):
+            if len(members) != 2 or not any(m in alloc.spilled for m in members):
+                continue
+            for m in members:
+                ivm = fl.intervals.get(m)
+                if not m.startswith("T") or m not in alloc.spilled or ivm is None or ivm.crosses_call \
+                        or ivm.start == ivm.end or _vreg_size_for_pref(m) not in (1, 2) \
+                        or m in call_results_4b or not _defs_const.get(m):
+                    continue
+                pris = {alloc.mapping[v] for v, i2 in fl.intervals.items()
+                        if v in alloc.mapping and v not in alloc.spilled and v != m and _overlaps(i2, ivm)}
+                interdit = getattr(ivm, "forbidden", set())
+                for r in ("WA", "BC", "DE", "HL"):
+                    if r not in pris and r not in interdit:
+                        alloc.mapping[m] = r
+                        alloc.spilled.discard(m)
+                        alloc.coalesce_leader[m] = m
+                        break
 
     for p in promoted:
         if p in alloc.mapping:

@@ -131,7 +131,8 @@ def project_runtime(project):
     """The platformer this project links: a translated engine plugin replacing
     states/platform.c (translated.py), else GB Studio's own file."""
     from .translated import runtime as translated_runtime
-    return translated_runtime(project, "states/platform.c") or runtime()
+    from .collision_ex import runtime as collision_ex_runtime
+    return translated_runtime(project, "states/platform.c") or collision_ex_runtime(project, "platform") or runtime()
 
 
 def widened_fields(data=None):
@@ -373,6 +374,9 @@ def platform_source(project, scene, width_tiles, height_tiles, interactions=None
     for ctype, key, _ in values:
         if f" {key};" not in defined:
             lines.append(f"{ctype} {key};")
+    if "plugin_patch" in data:          # translated Collision Ex: its macros (collision_ex.py)
+        from .collision_ex import state_prelude, support
+        lines += state_prelude(support(project), defined)
     lines += defined.split("\n")
     # The Game Boy C runtime clears BSS at power on and platform.c relies on it
     # (jump buffer, timers, attached actor...): the NGPC RAM is random (startup.c

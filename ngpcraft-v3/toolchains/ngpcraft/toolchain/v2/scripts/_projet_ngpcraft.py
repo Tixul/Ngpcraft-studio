@@ -48,9 +48,16 @@ def _vars_par_gmake(proj, mk_path):
     if gm is None:
         return None
     fd, cible = tempfile.mkstemp(suffix=".mk")
+    decoupe = not os.environ.get("V2_NO_GMAKE_ECHO_PAR_PARTIES")
     with os.fdopen(fd, "w") as f:
-        f.write("zz_vars_v2:\n\t@echo $(OBJ_DIR)\n\t@echo $(OBJS)\n"
-                "\t@echo $(CDEFS)\n")
+        if decoupe:
+            f.write("zz_vars_v2:\n\t@echo J $(OBJ_DIR)\n")
+            for var, tag in (("OBJS", "O"), ("CDEFS", "D")):
+                for i in range(1, 3000, 30):
+                    f.write(f"\t$(if $(word {i},$({var})),@echo {tag} $(wordlist {i},{i + 29},$({var})))\n")
+        else:
+            f.write("zz_vars_v2:\n\t@echo $(OBJ_DIR)\n\t@echo $(OBJS)\n"
+                    "\t@echo $(CDEFS)\n")
     try:
         r = subprocess.run([gm, "-s", "-f", os.path.basename(mk_path),
                             "-f", cible, "zz_vars_v2"], cwd=proj, env=_env_gmake(),
@@ -60,6 +67,15 @@ def _vars_par_gmake(proj, mk_path):
     finally:
         os.remove(cible)
     lignes = r.stdout.splitlines()
+    if decoupe:
+        if r.returncode != 0 or not lignes or not lignes[0].startswith("J"):
+            return None
+        par = {"J": [], "O": [], "D": []}
+        for l in lignes:
+            t = l.split()
+            if t and t[0] in par:
+                par[t[0]].extend(t[1:])
+        lignes = [" ".join(par["J"]), " ".join(par["O"]), " ".join(par["D"])]
     if r.returncode != 0 or len(lignes) < 3:
         return None
     obj_dir = lignes[0].strip().rstrip("/")

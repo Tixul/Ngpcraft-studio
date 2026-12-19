@@ -8,7 +8,11 @@
 #define CUT2 136
 #define LOW_ROW 25                   /* the two lower rows wait here, below the pictures */
 typedef void __interrupt FightInterrupt(void);
-Fight ngc_fight;
+/* The fight's RAM, given by fight_data.c (fighting.fight_ram): the map of the texts when the game has one, since a
+ * fight shows no text ; wipe: then it is left blank for the scene after, as at power on. */
+extern unsigned short ngc_fight_ram[];
+extern const unsigned char ngc_fight_wipe;
+#define ngc_fight (*(Fight *)ngc_fight_ram)
 short ngc_fight_sx[2], ngc_fight_sy[2], ngc_fight_cx, ngc_fight_cy;
 unsigned short ngc_fight_im[2];
 unsigned char ngc_fight_left[2], ngc_fight_front, ngc_fight_on;
@@ -319,4 +323,5 @@ void ngc_fight_stop(void) {          /* another scene comes: no more cuts, the f
     if (!ngc_fight_on) return;
     if (ngc_fight_on==1) *(FightInterrupt **)0x6FD4=before;
     ngc_fight_on=0; *(volatile u8 *)0x0020&=0xFE; *(volatile u8 *)0x8032=0; *(volatile u8 *)0x8033=0;
+    if (ngc_fight_wipe) { u16 n; u8 *p=(u8 *)&ngc_fight; for (n=sizeof(Fight);n;n--) *p++=0; }
 }

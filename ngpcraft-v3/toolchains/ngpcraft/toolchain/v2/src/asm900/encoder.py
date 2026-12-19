@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -139,12 +140,58 @@ def _canon(op: str) -> str:
     return _REG_CANON_RE.sub(lambda m: m.group(1).upper(), op)
 
 def encode_line(text: str) -> Encoded:
-    e = _encode_line_brut(text)
+    e = _encode_abs16_symbole(text)
+    if e is None:
+        e = _encode_line_brut(text)
     for r in e.relocs:
         if isinstance(r.sym, str) and (r.sym.upper() in R8I or r.sym.upper() in R16I
                                        or r.sym.upper() in R32I):
             raise Unsupported(f"registre pris pour un symbole : {text.strip()!r}")
     return e
+
+_ABS16_SYM = re.compile(r'\((\s*(?:_\w+|L\d+|S\d+)\s*(?:[+-]\s*\w+)?\s*):\s*16\s*\)')
+_ABS16_SYM_LIBRE = re.compile(r'\((\s*(?:[A-Za-z_][\w.$]*)\s*(?:[+-]\s*\w+)?\s*):\s*16\s*\)')
+
+_NON_SYMBOLES = frozenset(n.upper() for n in _REG_NAMES) | frozenset(c.upper() for c in CC_ALIAS) \
+    | frozenset(CC) | {"SR", "F", "F'", "PC"} \
+    | frozenset(n.upper() for n in _BANKED)
+
+def _symbole_libre() -> bool:
+    return not os.environ.get("V2_NO_ASM_SYMBOLE_LIBRE")
+
+def _est_symbole(nom: str) -> bool:
+    if re.fullmatch(r'_\w+|L\d+|S\d+', nom):
+        return True
+    return (_symbole_libre() and re.fullmatch(r'[A-Za-z_][\w.$]*', nom) is not None
+            and nom.upper() not in _NON_SYMBOLES)
+
+def _encode_abs16_symbole(text: str):
+    m = _ABS16_SYM.search(text)
+    if m is None and _symbole_libre():
+        m = _ABS16_SYM_LIBRE.search(text)
+        if m is not None and not _est_symbole(re.split(r'[\s+-]', m.group(1).strip())[0]):
+            m = None
+    if m is None:
+        return None
+    e = _encode_line_brut(text[:m.start()] + "(" + m.group(1).strip() + ")" + text[m.end():])
+    cand = [r for r in e.relocs if r.kind == 'abs24f' and r.size == 3]
+    if len(cand) != 1:
+        raise Unsupported(f"(sym:16) : forme non réductible {text.strip()!r}")
+    r = cand[0]
+    data = bytearray(e.data)
+    if r.off < 1 or data[r.off - 1] not in (0xC2, 0xD2, 0xE2, 0xF2):
+        raise Unsupported(f"(sym:16) : préfixe inattendu {text.strip()!r}")
+    data[r.off - 1] -= 1
+    del data[r.off + 2]
+    relocs = []
+    for x in e.relocs:
+        if x is r:
+            relocs.append(Reloc(r.off, 2, r.sym, 'abs16', r.addend))
+        elif x.off > r.off:
+            relocs.append(Reloc(x.off - 1, x.size, x.sym, x.kind, x.addend))
+        else:
+            relocs.append(x)
+    return Encoded(bytes(data), relocs)
 
 _BASES_TAILLE = frozenset((
     'ld', 'cp', 'add', 'adc', 'sub', 'sbc', 'and', 'or', 'xor', 'inc', 'dec',
@@ -255,6 +302,8 @@ def _encode_line_brut(text: str) -> Encoded:
                                       imm & 0xFF, (imm >> 8) & 0xFF,
                                       (imm >> 16) & 0xFF, (imm >> 24) & 0xFF]))
         sy = re.fullmatch(r'_\w+|L\d+', src)
+        if sy is None and src not in ('',) and _est_symbole(src) and not re.fullmatch(r'S\d+', src):
+            sy = True
         if sy is not None:
             if dst in R32I:
                 return Encoded(bytes([0x40 | R32I[dst], 0, 0, 0, 0]),
@@ -287,6 +336,10 @@ def _encode_line_brut(text: str) -> Encoded:
 
     def _sym_off(op):
         m = re.fullmatch(r'\(?\s*(_\w+|L\d+|S\d+)\s*(?:([+-])\s*(\w+))?\s*\)?', op)
+        if not m and _symbole_libre():
+            m = re.fullmatch(r'\(?\s*([A-Za-z_][\w.$]*)\s*(?:([+-])\s*(\w+))?\s*\)?', op)
+            if m and not _est_symbole(m.group(1)):
+                m = None
         if not m:
             return None
         add = 0

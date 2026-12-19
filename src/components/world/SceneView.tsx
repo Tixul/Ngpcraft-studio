@@ -332,8 +332,11 @@ const SceneView = memo(({ id, index, editable }: SceneViewProps) => {
   );
   const zoom = useAppSelector((state) => state.editor.zoom);
   // NgpCraft: background drawn in "NGPC native" colours.
-  const ngpcNative = useAppSelector((state) =>
-    isNgpcNativeBackground(state.ngpcraft.extension, scene?.backgroundId),
+  const ngpcNative = useAppSelector(
+    (state) =>
+      // A fight draws its stage in the PNG's colours (V3 scene_assets).
+      scene?.type === "FIGHTING" ||
+      isNgpcNativeBackground(state.ngpcraft.extension, scene?.backgroundId),
   );
   // Backdrop of the V3 plan (chosen or automatic), for transparent pixels.
   const ngpcBackdrop = useAppSelector((state) =>
@@ -352,7 +355,9 @@ const SceneView = memo(({ id, index, editable }: SceneViewProps) => {
   );
   const cameraWindow = useMemo(
     () =>
-      selected && secondBackground ? storedCamera ?? { x: 0, y: 0 } : undefined,
+      selected && secondBackground
+        ? (storedCamera ?? { x: 0, y: 0 })
+        : undefined,
     [selected, secondBackground, storedCamera],
   );
 
@@ -818,7 +823,10 @@ const SceneView = memo(({ id, index, editable }: SceneViewProps) => {
         )}
         {selected && scene.backgroundId && (
           <SceneOverlay $noPointerEvents>
-            <NgpcPaletteErrorsOverlay backgroundId={scene.backgroundId} />
+            <NgpcPaletteErrorsOverlay
+              backgroundId={scene.backgroundId}
+              native={scene.type === "FIGHTING"}
+            />
           </SceneOverlay>
         )}
         {showSceneScreenGrid && selected && (

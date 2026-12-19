@@ -11,7 +11,9 @@ export type NavigationSection =
   | "sounds"
   | "palettes"
   | "dialogue"
-  | "settings";
+  | "settings"
+  // NgpCraft: the fighters of FIGHTING scenes.
+  | "fighters";
 
 export interface NavigationState {
   section: NavigationSection;

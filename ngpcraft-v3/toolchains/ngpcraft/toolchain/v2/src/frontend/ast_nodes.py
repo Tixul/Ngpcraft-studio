@@ -19,6 +19,12 @@ class IntType(Type):
     typedef_alias: Optional[str] = None
 
 @dataclass
+class BitFieldType(IntType):
+    bf_base: Optional[Type] = None
+    bf_ordinal: int = 0
+    bf_width: int = 0
+
+@dataclass
 class FloatType(Type):
     nbytes: int = 4
 

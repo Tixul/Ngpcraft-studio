@@ -18,6 +18,8 @@ import { listFighters } from "lib/ngpcraft/fighters";
 import {
   DEFAULT_HUD,
   FightingSetting,
+  FLOOR_DEFAULT,
+  FLOOR_MARGIN,
   HUD_NAME_WIDTH,
   HUD_ROWS,
   HudKey,
@@ -25,6 +27,7 @@ import {
   isFightingSetting,
   nextFighter,
   NGPC_FIGHTERS_MAX,
+  STAGE_MIN,
   withHudElement,
   withHudValue,
 } from "shared/lib/ngpcraft/fighting";
@@ -115,6 +118,10 @@ describe("FIGHTING scenes", () => {
   test("the limits are those of the V3", () => {
     expect(v3).toContain(`ROSTER = ${NGPC_FIGHTERS_MAX} `);
     expect(v3).toContain(`NAME_W = ${HUD_NAME_WIDTH} `);
+    // the background of a fight, and how low its floor may go
+    expect(v3).toContain(`FLOOR = ${FLOOR_DEFAULT} `);
+    expect(v3).toContain(`if wide < ${STAGE_MIN} or high < ${STAGE_MIN}:`);
+    expect(v3).toContain(`FLOOR + min(255, high - ${FLOOR_DEFAULT + FLOOR_MARGIN})`);
     expect(v3).toContain(`(${HUD_ROWS.join(", ")})`);
     const keys = (v3.match(/HUD_KEYS = \{([^}]*)\}/) ?? [])[1] ?? "";
     expect(new Set(keys.match(/\w+/g))).toEqual(

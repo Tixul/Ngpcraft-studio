@@ -48,6 +48,8 @@ import API from "renderer/lib/api";
 import clipboardActions from "store/features/clipboard/clipboardActions";
 import { SongContextBar } from "components/music/toolbar/SongContextBar";
 import { APP_NAME } from "consts";
+import { sceneSelectors } from "store/features/entities/entitiesSelectors";
+import { NGPC_FIGHTING_TYPE } from "shared/lib/ngpcraft/fighting";
 
 const sectionAccelerators = {
   world: "CommandOrControl+1",
@@ -58,6 +60,7 @@ const sectionAccelerators = {
   palettes: "CommandOrControl+6",
   dialogue: "CommandOrControl+7",
   settings: "CommandOrControl+8",
+  fighters: "CommandOrControl+9",
 };
 
 const zoomSections = ["world", "sprites", "backgrounds", "ui"];
@@ -82,6 +85,15 @@ const AppToolbar: FC = () => {
   const running = buildStatus === "running";
   const cancelling = buildStatus === "cancelled";
 
+  // NgpCraft: the Fighters section is offered to projects that fight.
+  const showFighters = useAppSelector(
+    (state) =>
+      state.fightersDoc.present.fighters.length > 0 ||
+      sceneSelectors
+        .selectAll(state)
+        .some((scene) => scene.type === NGPC_FIGHTING_TYPE),
+  );
+
   const showZoom = zoomSections.includes(section);
   const showSearch = section === "world";
   const [searchTerm, setSearchTerm] = useState<string>(initalSearchTerm);
@@ -104,6 +116,7 @@ const AppToolbar: FC = () => {
       palettes: l10n("NAV_PALETTES"),
       dialogue: l10n("NAV_DIALOGUE_REVIEW"),
       settings: l10n("NAV_SETTINGS"),
+      fighters: l10n("NAV_FIGHTERS"),
     }),
     [],
   );
@@ -239,20 +252,25 @@ const AppToolbar: FC = () => {
             </span>
           }
         >
-          {Object.keys(sectionNames).map((key: string) => (
-            <MenuItem
-              key={key}
-              onClick={setSection(key as NavigationSection)}
-              style={{ minWidth: 150 }}
-            >
-              {sectionNames[key as NavigationSection]}
-              {sectionAccelerators[key as NavigationSection] && (
-                <MenuAccelerator
-                  accelerator={sectionAccelerators[key as NavigationSection]}
-                />
-              )}
-            </MenuItem>
-          ))}
+          {Object.keys(sectionNames)
+            .filter(
+              (key) =>
+                key !== "fighters" || showFighters || section === "fighters",
+            )
+            .map((key: string) => (
+              <MenuItem
+                key={key}
+                onClick={setSection(key as NavigationSection)}
+                style={{ minWidth: 150 }}
+              >
+                {sectionNames[key as NavigationSection]}
+                {sectionAccelerators[key as NavigationSection] && (
+                  <MenuAccelerator
+                    accelerator={sectionAccelerators[key as NavigationSection]}
+                  />
+                )}
+              </MenuItem>
+            ))}
         </DropdownButton>
         {showZoom && (
           <ZoomButton

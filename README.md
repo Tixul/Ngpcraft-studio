@@ -18,8 +18,9 @@ choose it, the official Toshiba TLCS-900 toolchain).
   format. All 151 events of GB Studio 4.3.2 are classified: 95 behave
   identically, 52 are adapted to the NGPC, 4 are refused (printer, Super
   Game Boy colours, *Weapon Attack*). The 128 engine fields are supported.
-  GB Studio event plugins are compiled; engine plugins (Game Boy C code)
-  are not. *Help → NGPC differences from GB Studio* lists every adaptation.
+  GB Studio event plugins are compiled, and nine engine plugins are supported
+  (see [Plugins](#plugins) below). *Help → NGPC differences from GB Studio*
+  lists every adaptation.
 - **NGPC screen and hardware**: 160 × 152 scenes (144 px GB Studio scenes
   are shown between thin bands), 4-bit colours, a native colour mode with up
   to 16 palettes taken from the PNG, a per-scene NGPC budget (tiles,
@@ -40,13 +41,70 @@ choose it, the official Toshiba TLCS-900 toolchain).
   Studio samples, converted (audio and 152 px backgrounds), which build and
   run as they are.
 
+## Plugins
+
+GB Studio has two kinds of plugins, and NgpCraft Studio treats them differently.
+
+- **Event plugins** add events written in JavaScript (the plugin has an
+  `events` folder and no `engine` folder). They are compiled for the NGPC like
+  GB Studio's own events: install them as in GB Studio. An event that uses
+  something the NGPC does not have is refused at build time, with its name and
+  where it is used.
+- **Engine plugins** change GB Studio's engine, written in C for the Game Boy
+  (the plugin has an `engine` folder). That code cannot run on the NGPC, so an
+  engine plugin works only if NgpCraft has a version of it for the NGPC. The
+  nine below are supported.
+
+### How to use a supported engine plugin
+
+1. Download the plugin **in the exact version listed below** (the editor's
+   Plugin Manager does not list GB Studio's plugin repository: most of its
+   engine plugins would not build).
+2. Copy its folder, unmodified, into the `plugins` folder of your project, as
+   in GB Studio.
+3. Use its events and settings as in GB Studio, then build or play.
+
+At build time NgpCraft recognises the plugin by the exact content of its
+engine files and uses its NGPC version instead; your project is not changed.
+A modified plugin, another version, or an engine plugin missing from the list
+is refused, and the message names the file that differs.
+
+### Supported engine plugins
+
+| Plugin | Author | Version | Where to get it | Limits on the NGPC |
+|---|---|---|---|---|
+| Platformer+ | becomingplural | commit `eb7488b` | [GBS_PlatformerPlus](https://github.com/becomingplural/GBS_PlatformerPlus) | its state scripts are refused; a game with a scene wider or taller than 255 tiles is refused |
+| Shmup Reloaded | Shin | v1.2 (for GB Studio 4.1.2) | [Shin's GB Studio lab](https://gbstudiolab.neocities.org/) | a game with a scene over 255 tiles is refused |
+| Actors Pass Through Actors | Shin | 3.0 (for GB Studio 4.1.2) | [Shin's GB Studio lab](https://gbstudiolab.neocities.org/) | only the value 0 is accepted (another value, or a script that writes it, is refused) |
+| CustomProjectile | | 1.3.1 (archive "4.1.2 and above") | | settings without a projectile are refused; a game with a scene over 255 tiles is refused |
+| Camera Ex | Mico27 | 1.0.2 | [gbs-CameraExPlugin](https://github.com/Mico27/gbs-CameraExPlugin), GB Studio plugin repository | a game with a scene over 255 tiles is refused; scripts that write its engine fields are refused |
+| Collision Ex | Mico27 | 4.3.10 | GB Studio plugin repository | *Tile Enter* and *Get Tile Collision* are refused in Point & Click scenes; a game with a scene over 255 tiles is refused |
+| Fade Street | Mico27 | 4.3.4 | [gbs-fadestreet](https://github.com/Mico27/gbs-fadestreet), GB Studio plugin repository | monochrome mode, the volume event and automatic colours are refused |
+| Menu Scene Type | Zone Booth (kinostl) | 1.0.0 | [GBS-Plugin---Menu-With-States](https://github.com/kinostl/GBS-Plugin---Menu-With-States), GB Studio plugin repository | text areas (*Prepare / Define Text Area*) are not supported yet; a game with a scene over 255 tiles is refused |
+| Continuous Scene | Mico27 | 4.3.9 | [gbs-ContinuousScenePlugin](https://github.com/Mico27/gbs-ContinuousScenePlugin), GB Studio plugin repository | see below |
+
+**Continuous Scene** links scenes so that the Game Boy scrolls from one into
+the next. On the NGPC one scene can be up to 4095 tiles wide or tall, so the
+connected scenes are **joined into one scene when the game is built**: their
+pictures, collisions, actors and triggers are put side by side, and the
+positions used by their scripts are moved to match. Differences: all the
+actors of the joined area are loaded at once, and its tiles count as one
+scene's. Refused: worlds that loop, *Remove Continuous Scene*,
+*Get Scroll Offset*, and connected scenes of different types or palettes.
+
+**Not supported**: the `engineAlt` variants that some plugins ship for
+working alongside Continuous Scene, MetaTile, DynamicActor, ScreenScroll or
+SceneStackEx, and every engine plugin not in the table. If you would like a
+plugin to be supported, ask on Discord.
+
 ## Requirements
 
 - **Toolchain**: the free **NgpCraft toolchain** is included and used by
   default, nothing to install. It is still in alpha: its ROMs can differ
   slightly from the Toshiba ones, a compiler bug remains possible, and the
   first build is longer (the engine is compiled once and cached). Known
-  problems: `ngpcraft-v3/docs/TOOLCHAIN_NGPCRAFT.md`.
+  problems: the "Known issues" of its
+  [CHANGELOG](https://github.com/Tixul/NgpCraft_Toolchain/blob/main/CHANGELOG.md).
 - **Toshiba TLCS-900 toolchain** (`cc900`, `asm900`, `tulink`, `tuconv`),
   optional and not distributed: choose it at first start or in
   *Preferences → NgpCraft → Toolchain*, and set its folder. Linux and macOS

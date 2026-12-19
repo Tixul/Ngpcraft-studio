@@ -169,8 +169,9 @@ UNITS += (
          dependencies=("scene_actors", "scene_input", "startup", "fight_data", *(_fighting.unit_name(m) for m in _fighting.MODULES)),
          object="scene_actors.rel", provenance=("Original V3: ngpcraft/fighting.py",),
          tests=("tests/test_fighting.py",), backend="background"),
-    Unit("fight_data", ("_fight_scenes", "_ngc_fighting_boot"), feature="fighting", object="fight_data.rel",
-         provenance=("Generated from the project's fighter files: ngpcraft/fighting.py",),
+    Unit("fight_data", ("_fight_scenes", "_ngc_fighting_boot", "_ngc_fight_ram", "_ngc_fight_wipe"), feature="fighting", object="fight_data.rel",
+         provenance=("Generated from the project's fighter files: ngpcraft/fighting.py ; ngc_fight_ram is defined in "
+                     "gbvm.c when the fight takes the map of the texts (fighting.fight_ram)",),
          tests=("tests/test_fighting.py",), backend="background"),
     *(Unit(_fighting.unit_name(m), _fighting.unit_symbols(m), feature="fighting", files=_fighting.unit_files(m),
            provenance=("Original V3 versus engine, ngpcraft/runtime/fighting ; the Timer0 cuts of fight_scene.c adapted from "
@@ -357,6 +358,36 @@ UNITS += (
          feature="camera_control", dependencies=("gbvm_scene", "camera_settings"), object="scene_actors.rel",
          provenance=("GBVM bd6f41c vm_camera.c, camera.c; selected camera state publication by scene_engine.py",),
          tests=("tests/test_camera_control.py",), backend="background"),
+    # Translated Camera Ex (Mico27): its public entry points vary with the natives the
+    # scripts call, declared by the export itself (scene report extra_publics).
+    Unit("camera_ex", (), feature="plugin:camera_ex", dependencies=("scene_actors",), object="scene_actors.rel",
+         provenance=("Camera Ex Plugin 1.0.2 (Mico27, github.com/Mico27/gbs-CameraExPlugin, engine 4.3.0-e1): "
+                     "camera_ex.c, vm_camera_ex.c and the camera.c patch, ported onto the V3 camera by "
+                     "ngpcraft/camera_ex.py",),
+         license="MIT; Copyright (c) Mico27; ngpcraft/plugins_translated/camera_ex",
+         tests=("tests/test_translated_plugins.py",), backend="background"),
+    Unit("collision_ex", (), feature="plugin:collision_ex", dependencies=("scene_actors",), object="scene_actors.rel",
+         provenance=("Collision Ex Plugin 4.3.10 (Mico27, plugins.gbstudio.dev, engine 4.3.0-e1): the state patches "
+                     "applied to GB Studio 4.3.2's states by tools/translate_collision_ex.py "
+                     "(ngpcraft/plugins_translated/collision_ex), collision_ex.h / collision_ex.c ported by "
+                     "ngpcraft/collision_ex.py",),
+         license="MIT; Copyright (c) Mico27; ngpcraft/plugins_translated/collision_ex",
+         tests=("tests/test_translated_plugins.py",), backend="background"),
+    Unit("fade_street", ("_ngc_fs_scene",), feature="plugin:fade_street", dependencies=("gbvm",), object="gbvm.rel",
+         provenance=("Fade Street 4.3.4 (Mico27 / Gearfo, plugins.gbstudio.dev, engine 4.3.0-e1): the patches of "
+                     "data_manager.c, fade_manager.c, interrupts.c, vm_palette.c and fade_street.c ported by "
+                     "ngpcraft/fade_street.py (ngpcraft/plugins_translated/fade_street)",),
+         license="MIT; Copyright (c) 2025 Mico27 (fade_street.c: Zero-Clause BSD, Gearfo); "
+                 "ngpcraft/plugins_translated/fade_street",
+         tests=("tests/test_translated_plugins.py",), backend="gbvm"),
+    # Translated Menu Scene Type (Zone Booth): its public entry points vary with the natives
+    # the scripts call (ngc_actor_menu_cell, ngc_ms_on_overlay), declared by the export itself.
+    Unit("menu_scene", (), feature="plugin:menu_scene", dependencies=("gbvm",), object="gbvm.rel",
+         provenance=("Menu Scene Type 1.0.0 (Zone Booth / kinostl, plugins.gbstudio.dev, engine 4.3.0-e1): "
+                     "menu_state_system.c, actors_as_option.c, dynamic_menu_system.c and the MENU_SCREEN "
+                     "scene type ported by ngpcraft/menu_scene.py (ngpcraft/plugins_translated/menu_scene)",),
+         license="MIT; Copyright (c) Zone Booth (kinostl); ngpcraft/plugins_translated/menu_scene",
+         tests=("tests/test_translated_plugins.py",), backend="gbvm"),
     Unit("camera_shake", ("_ngc_scroll_offset_x", "_ngc_scroll_offset_y"),
          feature="camera_shake", dependencies=("gbvm", "vblank_clock", "camera_shake_stream"), object="gbvm.rel",
          provenance=("GBVM vm_camera.c camera_shake_frames at bd6f41c; GBDK 4.3.0 rand recurrence; "

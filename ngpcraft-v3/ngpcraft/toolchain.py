@@ -376,6 +376,21 @@ def save_image_limit(size):
     return chip, chip - 0x8000
 
 
+def fit_save_blocks(data):
+    """(image, None) when it ends below the save blocks of the smallest chip holding it; else the image filled with
+    erased flash (0xFF) up to the next chip size, whose blocks sit at its top far above the code (the BIOS gives the
+    journal the chip's size, 0x6C58), and {"code_bytes", "cartridge_mbit"}."""
+    chip, limit = save_image_limit(len(data))
+    if len(data) <= limit:
+        return data, None
+    bigger = next((c for c in CHIP_BYTES if c > chip), None)
+    if bigger is None:
+        raise CompileError(f"ROM: {len(data)} bytes reach the save blocks of the 16 Mbit cartridge "
+                           f"(two 8 KiB blocks at 0x{limit:06X}, FlashMem.txt); the journal "
+                           "would erase the game's own code")
+    return data + b"\xff" * (bigger - len(data)), {"code_bytes": len(data), "cartridge_mbit": bigger >> 17}
+
+
 TOOLCHAIN_KINDS = ("toshiba", "ngpcraft")
 
 
@@ -500,12 +515,9 @@ def _finish_rom(dest, manifest, linked):
         payload, pages = check_rom(data, link_audit["public_symbols"], state_units, "ROM", slots)
         save = {"payload_max_bytes": payload, "pages_per_slot": pages, "slots": slots,
                 "journal_pages": slots * pages + 1}
+    padded = None
     if "save_journal" in manifest["features"]:
-        chip, limit = save_image_limit(len(data))
-        if len(data) > limit:
-            raise CompileError(f"ROM: {len(data)} bytes reach the save blocks of a {chip >> 17} Mbit cartridge "
-                               f"(two 8 KiB blocks at 0x{limit:06X}, FlashMem.txt); the journal "
-                               "would erase the game's own code")
+        data, padded = fit_save_blocks(data)
     result = {"stage": "linked-rom", "complete_rom": True, "rom": "rom/game.ngc",
               "header": header, "objects": linked["objects"],
               "compiler_sha256": linked["compiler_sha256"], "tool_output": linked["tool_output"],
@@ -514,6 +526,8 @@ def _finish_rom(dest, manifest, linked):
               "toolchain": linked["toolchain"]}
     if save is not None:
         result["save"] = save
+    if padded is not None:
+        result["padded_for_save"] = padded
     if "debug" in manifest["features"]:
         from .debug_build import read_layout
         result["debug"] = read_layout(data, link_audit["public_symbols"], manifest["debug"]["banks"]["count"])

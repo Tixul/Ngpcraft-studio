@@ -724,6 +724,24 @@ class Codegen:
                         return IntType(nbytes=1, signed=(tid == 2), kind="char")
                 return t
             lt, rt = _tac_t(left, lt), _tac_t(right, rt)
+        if op in self._OPS_MIXTE[:8] and not _genv("V2_NO_CONST_DECALEE_INT"):
+            def _cdec(x):
+                return isinstance(x, BinaryOp) and x.op in ("<<", ">>") and self._const_int_value(x) is not None
+
+            def _oct(x, t):
+                return self._const_int_value(x) is None and isinstance(t, IntType) and t.nbytes == 1
+            if (_cdec(right) and _oct(left, lt)) or (_cdec(left) and _oct(right, rt)):
+                return TYPE_INT
+        if op in ("&", "|") and not _genv("V2_NO_LITTERAL_OCTET_THC1"):
+            _vl, _vr = self._const_int_value(left), self._const_int_value(right)
+            if (_vr is not None and (128 <= _vr <= 255 or self._lit_octet_u(right)) and self._signe_octet(left)) \
+                    or (_vl is not None and (128 <= _vl <= 255 or self._lit_octet_u(left)) and self._signe_octet(right)):
+                return 3
+        if op in self._OPS_MIXTE[:8] and not _genv("V2_NO_MIXTE_OCTET_U8") \
+                and self._const_int_value(left) is None and self._const_int_value(right) is None:
+            _sl, _sr = self._signe_octet(left), self._signe_octet(right)
+            if _sl is not None and _sr is not None and _sl != _sr:
+                return 3
         def _hors_octet(x):
             if isinstance(x, UnaryOp) and x.op in ("-", "~") and isinstance(x.operand, IntLiteral) \
                     and x.operand.suffix == "":
@@ -739,6 +757,10 @@ class Codegen:
                     and self._const_int_value(right) is None \
                     and not _genv("V2_NO_BITOP_OCTET_SIGNE_VARIABLE"):
                 _ts = rt
+            if isinstance(lt, IntType) and isinstance(rt, IntType) and lt.signed != rt.signed \
+                    and self._const_int_value(left) is None and self._const_int_value(right) is None \
+                    and not _genv("V2_NO_BITOP_MIXTE_NON_SIGNE"):
+                return 3
             return 2 if (isinstance(_ts, IntType) and _ts.signed) else 3
         if op in ("+", "-"):
             if isinstance(lt, PtrType) and isinstance(rt, IntType):
@@ -766,6 +788,15 @@ class Codegen:
 
         l_is_lit = lv is not None
         r_is_lit = rv is not None
+        if not _genv("V2_NO_LITTERAL_OCTET_THC1") and op in self._OPS_MIXTE[:8]:
+            def _neg(v):
+                return v is not None and (-127 if not _genv("V2_NO_LITTERAL_NEG_128_INT") else -128) <= v < 0
+            def _haut(v):
+                return v is not None and 128 <= v <= 255
+            if (self._is_unsigned_int(lt, 1) and _neg(rv)) or (self._is_unsigned_int(rt, 1) and _neg(lv)):
+                return 3
+            if (self._is_signed_int(lt, 1) and _haut(rv)) or (self._is_signed_int(rt, 1) and _haut(lv)):
+                return 3
         if self._is_unsigned_int(lt, 1) and (self._is_unsigned_int(rt, 1)
                                              or _fits(rv, True)):
             return 3
@@ -825,6 +856,9 @@ class Codegen:
             if struct is not None and struct.fields:
                 info = self._find_struct_field(struct, e.field)
                 if info is not None:
+                    from .ast_nodes import BitFieldType
+                    if isinstance(info[0].type, BitFieldType) and info[0].type.bf_base is not None:
+                        return info[0].type.bf_base
                     return info[0].type
             return None
         if isinstance(e, Cast):
@@ -1134,6 +1168,18 @@ class Codegen:
             f = next((f for f in struct_type.fields if f.name == field_name),
                      None)
             return (f, 0) if f is not None else None
+        from .tac_writer import a_champ_de_bits
+        if a_champ_de_bits(struct_type):
+            _lay = self.w.struct_layout(struct_type)[0]
+            for _i, f in enumerate(struct_type.fields):
+                if f.name != field_name:
+                    continue
+                _o, _bf = _lay[_i]
+                if _bf is None:
+                    return (f, _o)
+                import dataclasses as _dc
+                return (_dc.replace(f, type=self.w.bitfield_type(f, _bf)), _o)
+            return None
         offset = 0
         for f in struct_type.fields:
             sz = self.w.sizeof_type(f.type)
@@ -1613,6 +1659,15 @@ class Codegen:
                     finally:
                         self._pending_direct_scalar_value = False
                 out.append(f"=,I{iid},{tmp.value},T{tag_id}\n")
+                return
+            elif isinstance(vd.init, Call) and isinstance(vd.init.func, Identifier) \
+                    and self._agregat_param_cache(self._expr_type(vd.init)) \
+                    and not _genv("V2_NO_AGREGAT_DECL_DIRECTE"):
+                self._agg_dest_pour = (id(vd.init), f"I{iid}")
+                try:
+                    self._lower_expr(vd.init, out, temps)
+                finally:
+                    self._agg_dest_pour = None
                 return
             elif isinstance(vd.init, Call):
                 tag_id = self._alloc(out, self.w.base_type_id(vd.type))
@@ -2169,7 +2224,9 @@ class Codegen:
                 while isinstance(v, Cast) \
                         and not _genv("V2_NO_CHAMP_PTR_CAST"):
                     v = v.operand
-                if isinstance(v, StringLiteral):
+                if v is None and not _genv("V2_NO_CHAMP_PTR_ABSENT"):
+                    self.w.write("\t,l0\n")
+                elif isinstance(v, StringLiteral):
                     sid = self.w.next_static()
                     self.w.write(f"\t,lS{sid}\n")
                     pending_strings.append((sid, v.value))
@@ -2316,6 +2373,7 @@ class Codegen:
         self._lower_stmt(else_body, out, temps)
 
     def _lower_if(self, s: If, out: list[str], temps: list) -> None:
+        s, _ = self._stmt_cond_pliee(s)
         if s.else_body is None:
             cond_const = self._const_cond_value(s.cond)
             if cond_const is not None:
@@ -2358,6 +2416,27 @@ class Codegen:
             else:
                 self._emit_or_operand(s.cond.left, l_then, l_skip, False, out, temps)
                 self._emit_or_operand(s.cond.right, l_then, l_skip, True, out, temps)
+            out.append(f"LAB,L{l_then}\n")
+            self._lower_stmt(s.then_body, out, temps)
+            if s.else_body is None:
+                out.append(f"LAB,L{l_skip}\n")
+            elif self._stmt_always_returns(s.then_body):
+                out.append(f"LAB,L{l_skip}\n")
+                self._lower_else_branch(s.else_body, out, temps)
+            else:
+                l_end = self.w.next_label()
+                out.append(f"JMP,L{l_end}\n")
+                out.append(f"LAB,L{l_skip}\n")
+                self._lower_else_branch(s.else_body, out, temps)
+                out.append(f"LAB,L{l_end}\n")
+            return
+        if self._is_logical_op(s.cond) and not _genv("V2_NO_COURT_CIRCUIT_MIXTE") \
+                and self._cc_mixte(s.cond):
+            l_then = self.w.next_label()
+            l_skip = self.w.next_label()
+            propre: dict = {}
+            self._cc_etiquettes(s.cond, l_then, propre)
+            self._cc_jf(s.cond, l_skip, propre, out, temps)
             out.append(f"LAB,L{l_then}\n")
             self._lower_stmt(s.then_body, out, temps)
             if s.else_body is None:
@@ -2450,6 +2529,116 @@ class Codegen:
         else:
             out.append(f"TRUE,{c.value},,L{l_then}\n")
 
+    def _cc_mixte(self, e: Expr) -> bool:
+        ops = set()
+
+        def tour(x):
+            if self._is_logical_op(x):
+                ops.add(x.op)
+                tour(x.left)
+                tour(x.right)
+        tour(e)
+        return ops == {"&&", "||"}
+
+    def _cc_etiquettes(self, e: Expr, propre_e: int, propre: dict) -> None:
+        propre[id(e)] = propre_e
+        if not self._is_logical_op(e):
+            return
+        self._cc_etiquettes(e.right, propre_e, propre)
+        if self._is_logical_op(e.left):
+            self._cc_etiquettes(e.left, self.w.next_label(), propre)
+
+    def _cc_feuille(self, e: Expr, out: list, temps: list) -> "_ExprResult":
+        return self._lower_cond(e, out, temps, in_shortcircuit=True)
+
+    def _cc_fin(self, e: Expr, parent_propre: Optional[int], propre: dict, out: list) -> None:
+        if propre[id(e)] != parent_propre:
+            out.append(f"LAB,L{propre[id(e)]}\n")
+
+    def _cc_feuille_inv(self, e: Expr, out: list, temps: list) -> "_ExprResult":
+        if isinstance(e, UnaryOp) and e.op == "!" and not _genv("V2_NO_BOUCLE_CC_NON"):
+            return self._cc_feuille(e.operand, out, temps)
+        return self._lower_cond_negated(e, out, temps)
+
+    def _cc_jf(self, e: Expr, faux: int, propre: dict, out: list, temps: list,
+               parent_propre: Optional[int] = None, inv: bool = False) -> None:
+        if not self._is_logical_op(e):
+            if inv:
+                c = self._cc_feuille_inv(e, out, temps)
+                out.append(f"TRUE,{c.value},,L{faux}\n")
+                return
+            c = self._cc_feuille(e, out, temps)
+            out.append(f"FALSE,{c.value},,L{faux}\n")
+            return
+        moi = propre[id(e)]
+        if e.op == "&&":
+            self._cc_jf(e.left, faux, propre, out, temps, moi, inv)
+            self._cc_jf(e.right, faux, propre, out, temps, moi, inv)
+        else:
+            self._cc_jt(e.left, moi, propre, out, temps, moi, inv)
+            self._cc_jf(e.right, faux, propre, out, temps, moi, inv)
+        if parent_propre is not None:
+            self._cc_fin(e, parent_propre, propre, out)
+
+    def _cc_jt(self, e: Expr, vrai: int, propre: dict, out: list, temps: list,
+               parent_propre: Optional[int] = None, inv: bool = False) -> None:
+        if not self._is_logical_op(e):
+            if inv:
+                c = self._cc_feuille_inv(e, out, temps)
+                out.append(f"FALSE,{c.value},,L{vrai}\n")
+                return
+            c = self._cc_feuille(e, out, temps)
+            out.append(f"TRUE,{c.value},,L{vrai}\n")
+            return
+        moi = propre[id(e)]
+        if e.op == "||":
+            self._cc_jt(e.left, vrai, propre, out, temps, moi, inv)
+            self._cc_jt(e.right, vrai, propre, out, temps, moi, inv)
+        else:
+            self._cc_jf(e.left, moi, propre, out, temps, moi, inv)
+            self._cc_jt(e.right, vrai, propre, out, temps, moi, inv)
+        if parent_propre is not None:
+            self._cc_fin(e, parent_propre, propre, out)
+
+    def _cc_boucle_ok(self, cond: Optional[Expr]) -> bool:
+        if cond is None or not self._is_logical_op(cond):
+            return False
+        if self._cc_mixte(cond):
+            return not _genv("V2_NO_BOUCLE_CC_MIXTE")
+        return not _genv("V2_NO_BOUCLE_CC_PURE")
+
+    def _cc_nb_gauches(self, e: Expr) -> int:
+        if not self._is_logical_op(e):
+            return 0
+        return self._cc_nb_gauches(e.left) + self._cc_nb_gauches(e.right) + (1 if self._is_logical_op(e.left) else 0)
+
+    def _lower_loop_cc(self, cond: Expr, body: Stmt, step: Optional[Expr], out: list[str], temps: list) -> None:
+        l_exit = self.w.next_label()
+        l_head = self.w.next_label()
+        for _ in range(self._cc_nb_gauches(cond)):
+            self.w.next_label()
+        l_test = self.w.next_label()
+        out.append(f"JMP,L{l_test}\n")
+        out.append(f"LAB,L{l_head}\n")
+        self._for_continue_seq += 1
+        cont_marker = f"__CONT{self._for_continue_seq}__"
+        prev_break, prev_continue = self._break_label, self._continue_label
+        self._break_label = l_exit
+        self._continue_label = cont_marker
+        try:
+            self._lower_stmt(body, out, temps)
+        finally:
+            self._break_label, self._continue_label = prev_break, prev_continue
+        if cont_marker in self._cont_marker_ids:
+            out.append(f"LAB,L{self._cont_marker_ids[cont_marker]}\n")
+        if step is not None:
+            self._lower_expr(step, out, temps)
+        out.append(f"LAB,L{l_test}\n")
+        propre: dict = {}
+        self._cc_etiquettes(cond, l_exit, propre)
+        self._cc_jt(cond, l_head, propre, out, temps, inv=True)
+        out.append(f"LAB,L{l_exit}\n")
+
     @staticmethod
     def _stmt_always_returns(s: Stmt) -> bool:
         if isinstance(s, Return):
@@ -2484,12 +2673,20 @@ class Codegen:
 
     def _lower_cond(self, e: Expr, out: list[str], temps: list,
                     in_shortcircuit: bool = False) -> "_ExprResult":
+        _e0 = e
+        e = self._cmp_octet_calcule_reecrit(e)
         if isinstance(e, BinaryOp) and e.op in ("<", "<=", ">", ">=", "==", "!=") \
                 and not _genv("V2_NO_PLIE_LOGIQUE"):
             _v = self._plie_comparaison(e)
+            if _v is None and e is not _e0:
+                _v = self._byte_range_comparison_value(e)
+                if _v is None:
+                    _v = self._plie_cmp_octet_hors_domaine(e)
             if _v is not None:
                 e = IntLiteral(value=_v)
         e = self._cmp_constante_a_droite(e)
+        if isinstance(e, BinaryOp):
+            e = self._mixte_octet_u8(e)
         if (
             isinstance(e, BinaryOp)
             and e.op in ("==", "!=", "<", "<=", ">", ">=")
@@ -2614,6 +2811,7 @@ class Codegen:
         return "#"
 
     def _lower_while(self, s: While, out: list[str], temps: list) -> None:
+        s, _plie_octet = self._stmt_cond_pliee(s)
         and_ops = self._flatten_loop_and(s.cond)
         if and_ops is not None:
             self._lower_loop_shortcircuit_and(and_ops, s.body, None, out, temps)
@@ -2638,6 +2836,20 @@ class Codegen:
             out.append(f"JMP,L{l_head}\n")
             if brk_marker in self._cont_marker_ids:
                 out.append(f"LAB,L{self._cont_marker_ids[brk_marker]}\n")
+            return
+        if cval == 0 and _plie_octet:
+            l_exit = self.w.next_label()
+            out.append(f"JMP,L{l_exit}\n")
+            prev_break, prev_continue = self._break_label, self._continue_label
+            self._break_label = self._continue_label = l_exit
+            try:
+                self._lower_stmt(s.body, out, temps)
+            finally:
+                self._break_label, self._continue_label = prev_break, prev_continue
+            out.append(f"LAB,L{l_exit}\n")
+            return
+        if cval is None and self._cc_boucle_ok(s.cond):
+            self._lower_loop_cc(s.cond, s.body, None, out, temps)
             return
         cond_res = self._lower_cond(s.cond, out, temps)
         l_exit = self.w.next_label()
@@ -2664,6 +2876,7 @@ class Codegen:
         out.append(f"LAB,L{l_exit}\n")
 
     def _lower_do_while(self, s: DoWhile, out: list[str], temps: list) -> None:
+        s, _ = self._stmt_cond_pliee(s)
         l_head = self.w.next_label()
         out.append(f"LAB,L{l_head}\n")
         prev_break, prev_continue = self._break_label, self._continue_label
@@ -2683,6 +2896,16 @@ class Codegen:
             self._break_label, self._continue_label = prev_break, prev_continue
         if cont_marker in self._cont_marker_ids:
             out.append(f"LAB,L{self._cont_marker_ids[cont_marker]}\n")
+        if self._const_int_value(s.cond) is None and self._cc_boucle_ok(s.cond):
+            if brk_marker in self._cont_marker_ids:
+                exit_id = self._cont_marker_ids[brk_marker]
+            else:
+                exit_id = self.w.next_label()
+            propre: dict = {}
+            self._cc_etiquettes(s.cond, exit_id, propre)
+            self._cc_jt(s.cond, l_head, propre, out, temps, inv=True)
+            out.append(f"LAB,L{exit_id}\n")
+            return
         if self._const_int_value(s.cond) != 0:
             cond_res = self._lower_cond_negated(s.cond, out, temps)
             out.append(f"FALSE,{cond_res.value},,L{l_head}\n")
@@ -2699,9 +2922,30 @@ class Codegen:
                     self._lower_local_decl(d, out, temps)
         elif isinstance(s.init, Expr):
             self._lower_expr(s.init, out, temps)
+        s, _plie_octet = self._stmt_cond_pliee(s)
+        if _plie_octet and type(s.cond) is IntLiteral:
+            if s.cond.value:
+                s = copy.copy(s)
+                s.cond = None
+            else:
+                l_exit = self.w.next_label()
+                out.append(f"JMP,L{l_exit}\n")
+                prev_break, prev_continue = self._break_label, self._continue_label
+                self._break_label = self._continue_label = l_exit
+                try:
+                    self._lower_stmt(s.body, out, temps)
+                    if s.step is not None:
+                        self._lower_expr(s.step, out, temps)
+                finally:
+                    self._break_label, self._continue_label = prev_break, prev_continue
+                out.append(f"LAB,L{l_exit}\n")
+                return
         and_ops = self._flatten_loop_and(s.cond)
         if and_ops is not None:
             self._lower_loop_shortcircuit_and(and_ops, s.body, s.step, out, temps)
+            return
+        if s.cond is not None and self._const_int_value(s.cond) is None and self._cc_boucle_ok(s.cond):
+            self._lower_loop_cc(s.cond, s.body, s.step, out, temps)
             return
         infinite = s.cond is None
         brk_marker = None
@@ -2965,6 +3209,19 @@ class Codegen:
 
         out.append(f"LAB,L{l_disp}\n")
         case_items = [it for it in items if it[0] == "case"]
+        if isinstance(expr_type, IntType) and expr_type.nbytes == 1 \
+                and not _genv("V2_NO_SWITCH_CASE_OCTET"):
+            vus, gardes = set(), []
+            for it in case_items:
+                v = it[1] & 0xFF
+                if expr_type.signed and v > 127:
+                    v -= 256
+                if v in vus:
+                    raise CodegenError(f"Duplicate case in switch '{v}' (valeur convertie dans le type "
+                                       f"octet du scrutateur, comme thc1 Error-260)")
+                vus.add(v)
+                gardes.append([it[0], v, it[2], it[3]])
+            case_items = gardes
         default_label: Optional[int] = None
         for it in items:
             if it[0] == "default":
@@ -3144,6 +3401,10 @@ class Codegen:
             and r.expr.op in ("+", "-", "*", "/", "%", "&", "|", "^")
             and return_type_id >= FIRST_USER_TYPE_ID
             and self._binop_promoted_type_id(r.expr.left, r.expr.right, r.expr.op) in (2, 3)
+            and (_genv("V2_NO_RETOUR_TYPEDEF_LARGE")
+                 or not isinstance(self._current_fn_type.return_type, IntType)
+                 or self._current_fn_type.return_type.nbytes == 1
+                 or not self._octet_survit_xo(r.expr))
         ):
             result = self._lower_binop(
                 r.expr, out, temps, result_type_override=return_type_id
@@ -3171,6 +3432,7 @@ class Codegen:
         if isinstance(e, Identifier):
             return self._lower_ident(e, out, temps)
         if isinstance(e, BinaryOp):
+            e = self._cmp_octet_calcule_reecrit(e)
             if e.op in ("<", "<=", ">", ">=", "==", "!=") \
                     and not _genv("V2_NO_PLIE_COMPARAISON"):
                 res = self._plie_comparaison(e)
@@ -3372,6 +3634,11 @@ class Codegen:
             return _ExprResult(value=f"T{tid}", type_tag=f"T{tid}")
         ptr_tid, base_ref, offset = prepared
         out.append(f"+,{base_ref},#LU{offset},T{ptr_tid}\n")
+        if self._cible_champ_de_bits(e) and not getattr(e, "_bf_direct", False):
+            _t = self._expr_type(e)
+            _v = self._alloc(out, self.w.type_id(_t) if _t is not None else TYPE_INT)
+            out.append(f"=,T{_v},*T{ptr_tid},T{_v}\n")
+            return _ExprResult(value=f"T{_v}", type_tag=f"T{_v}")
         return _ExprResult(value=f"*T{ptr_tid}", type_tag=f"T{ptr_tid}")
 
     @staticmethod
@@ -3460,10 +3727,19 @@ class Codegen:
                 return t
             then_type = _type_bras(e.then_val, then_type)
             else_type = _type_bras(e.else_val, else_type)
+        if not _genv("V2_NO_TERNAIRE_BRAS_TABLEAU"):
+            if isinstance(then_type, ArrayType):
+                then_type = PtrType(target=then_type.element)
+            if isinstance(else_type, ArrayType):
+                else_type = PtrType(target=else_type.element)
         if isinstance(then_type, PtrType) or isinstance(else_type, PtrType):
             ptr_type = (then_type if isinstance(then_type, PtrType)
                         else else_type)
             return self.w.type_id(ptr_type)
+        if (isinstance(then_type, FunctionType) or isinstance(else_type, FunctionType)) \
+                and not _genv("V2_NO_TERNAIRE_PTR_FONCTION"):
+            fn_t = then_type if isinstance(then_type, FunctionType) else else_type
+            return self.w.type_id(PtrType(target=fn_t))
         def _est_cmp(x):
             return (isinstance(x, BinaryOp) and x.op in (
                 "<", "<=", ">", ">=", "==", "!=", "&&", "||")) \
@@ -3818,6 +4094,15 @@ class Codegen:
             return _ExprResult(value=f"{pre}{v}", type_tag="T1")
         return self._lower_const_int_value(v, pre, type_id)
 
+    def _tilde_octet(self, e: Expr, value, type_id: int):
+        x = e
+        while isinstance(x, Cast):
+            x = x.operand
+        if value is not None and type_id in (2, 3) and isinstance(x, UnaryOp) and x.op == "~" \
+                and isinstance(x.operand, IntLiteral) and not _genv("V2_NO_TILDE_OCTET"):
+            return value & 0xFF
+        return value
+
     def _cst_octet_brut(self, value: int, force_prefix: str, type_id: int) -> "_ExprResult":
         if type_id in (2, 3) and not -128 <= value <= 255 and not _genv("V2_NO_CST_OCTET_BRUT"):
             return _ExprResult(value=f"#{value}", type_tag="T1")
@@ -3850,6 +4135,13 @@ class Codegen:
             if d == absorbant and self._expr_sans_effet(e.left):
                 return absorbant
             return None
+        _ex = self._cmp_octet_calcule_reecrit(e)
+        if _ex is not e:
+            _vx = self._byte_range_comparison_value(_ex)
+            if _vx is None:
+                _vx = self._plie_cmp_octet_hors_domaine(_ex)
+            if _vx is not None:
+                return _vx
         bounded = self._byte_range_comparison_value(e)
         if bounded is not None:
             return bounded
@@ -3873,6 +4165,20 @@ class Codegen:
         value_expr = e.right if lc is not None else e.left
         constant = lc if lc is not None else rc
         _cst_e = e.left if lc is not None else e.right
+        _octet_x = None if _genv("V2_NO_CMP_OCTET_THC1") else self._type_octet_cmp(value_expr)
+        if _octet_x is not None:
+            _lo8, _hi8 = (-128, 127) if _octet_x == 2 else (0, 255)
+            if not _lo8 <= constant <= _hi8 and self._constante_octet(_cst_e):
+                return None
+            _tce8 = self._expr_type(_cst_e)
+            if (_octet_x == 2 and isinstance(_tce8, IntType) and _tce8.nbytes in (2, 4)
+                    and not _tce8.signed and not self._constante_octet(_cst_e)
+                    and not _genv("V2_NO_REPLI_OCTET_NON_SIGNE")):
+                return None
+            if isinstance(value_expr, (BinaryOp, UnaryOp, Cast)) and not self._lvalue_sans_effet(value_expr):
+                if not self._expr_sans_effet(value_expr):
+                    return None
+                return self._pli_plage(e.op, lc is not None, constant, _lo8, _hi8)
         _tce = self._expr_type(_cst_e)
         _tve = self._expr_type(value_expr)
         _expr32 = (isinstance(_tce, IntType) and _tce.nbytes == 4
@@ -3933,6 +4239,105 @@ class Codegen:
         if op == ">=":
             return 1 if lo >= constant else (0 if hi < constant else None)
         return None
+
+    def _cond_pliee_octet(self, e: Optional[Expr]) -> Optional[Expr]:
+        if e is None or _genv("V2_NO_CMP_OCTET_THC1"):
+            return e
+
+        def lit(v):
+            return IntLiteral(line=getattr(e, "line", 0), col=getattr(e, "col", 0), value=v)
+
+        def cst(x):
+            return x.value if type(x) is IntLiteral and x.suffix == "" else None
+
+        if isinstance(e, UnaryOp) and e.op == "!" and not e.postfix:
+            o = self._cond_pliee_octet(e.operand)
+            if cst(o) is not None and o is not e.operand:
+                return lit(0 if cst(o) else 1)
+            return e if o is e.operand else UnaryOp(line=e.line, col=e.col, op="!", operand=o)
+        if not isinstance(e, BinaryOp):
+            return e
+        if e.op in ("==", "!=", "<", "<=", ">", ">="):
+            if not self._expr_sans_effet(e.left) or not self._expr_sans_effet(e.right):
+                return e
+            try:
+                v = self._byte_range_comparison_value(e)
+            except Exception:
+                v = None
+            return e if v is None else lit(v)
+        if e.op not in ("&&", "||"):
+            return e
+        g, d = self._cond_pliee_octet(e.left), self._cond_pliee_octet(e.right)
+        if g is e.left and d is e.right:
+            return e
+        cg = cst(g) if g is not e.left else None
+        cd = cst(d) if d is not e.right else None
+        absorbant = 0 if e.op == "&&" else 1
+        if cg is not None:
+            return lit(absorbant) if (cg != 0) == bool(absorbant) else d
+        if cd is not None:
+            if (cd != 0) != bool(absorbant):
+                return g
+            if self._expr_sans_effet(g):
+                return lit(absorbant)
+        return BinaryOp(line=e.line, col=e.col, op=e.op, left=g, right=d)
+
+    def _stmt_cond_pliee(self, s):
+        c = self._cond_pliee_octet(s.cond)
+        if c is s.cond:
+            return s, False
+        s2 = copy.copy(s)
+        s2.cond = c
+        return s2, True
+
+    @staticmethod
+    def _pli_plage(op: str, cst_a_gauche: bool, constant: int, lo: int, hi: int) -> Optional[int]:
+        if cst_a_gauche:
+            op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[op]
+        if op == "==":
+            return 0 if not lo <= constant <= hi else None
+        if op == "!=":
+            return 1 if not lo <= constant <= hi else None
+        if op == "<":
+            return 1 if hi < constant else (0 if lo >= constant else None)
+        if op == "<=":
+            return 1 if hi <= constant else (0 if lo > constant else None)
+        if op == ">":
+            return 1 if lo > constant else (0 if hi <= constant else None)
+        if op == ">=":
+            return 1 if lo >= constant else (0 if hi < constant else None)
+        return None
+
+    def _type_octet_cmp(self, x: Expr) -> Optional[int]:
+        if isinstance(x, Cast):
+            t = self._expr_type(x)
+            if isinstance(t, IntType) and t.nbytes == 1:
+                return 2 if t.signed else 3
+            return None
+        tid = self._type_bras_octet_xo(x)
+        if tid is None and isinstance(x, BinaryOp) and x.op in self._OPS_MIXTE[:8] \
+                and not _genv("V2_NO_MIXTE_OCTET_U8") \
+                and self._const_int_value(x.left) is None and self._const_int_value(x.right) is None \
+                and self._type_bras_octet_xo(x.left) is not None \
+                and self._type_bras_octet_xo(x.right) is not None:
+            return 3
+        return tid
+
+    @staticmethod
+    def _constante_octet(c: Expr) -> bool:
+        if isinstance(c, Cast):
+            t = c.target_type
+            return isinstance(t, IntType) and t.nbytes == 1
+        if isinstance(c, CharLiteral):
+            return True
+        if isinstance(c, IntLiteral):
+            return c.suffix == "" and 0 <= c.value <= 255
+        if isinstance(c, UnaryOp) and c.op == "-" and not c.postfix:
+            o = c.operand
+            if isinstance(o, CharLiteral):
+                return True
+            return isinstance(o, IntLiteral) and o.suffix == "" and 1 <= o.value <= 127
+        return False
 
     def _expr_sans_effet(self, e: Expr) -> bool:
         if isinstance(e, IntLiteral):
@@ -4009,10 +4414,52 @@ class Codegen:
             return False
         return {g[0], d[0]} >= {"s", "u"}
 
+    def _cmp_octet_calcule_reecrit(self, e):
+        if not isinstance(e, BinaryOp) or e.op not in ("<", "<=", ">", ">=", "==", "!=") \
+                or _genv("V2_NO_CMP_OCTET_CALCULE_NON_TRONQUE") or _genv("V2_NO_PLIE_CHAR_THC1"):
+            return e
+        for cote in (0, 1):
+            c_, o_ = (e.left, e.right) if cote == 0 else (e.right, e.left)
+            if self._const_int_value(c_) is None or self._const_int_value(o_) is not None:
+                continue
+            ct = self._const_typee(c_)
+            if ct is None or ct[1] not in ("u8", "s8") or ct[2]:
+                continue
+            v = ct[0]
+            if (-128 <= v <= 127) if ct[1] == "s8" else (0 <= v <= 255):
+                continue
+            to = self._expr_type(o_)
+            if not (isinstance(to, IntType) and to.nbytes == 1):
+                continue
+            lit = IntLiteral(line=e.line, col=e.col, value=abs(v), suffix="")
+            if v < 0:
+                lit = UnaryOp(line=e.line, col=e.col, op="-", operand=lit)
+            if not to.signed or not (-128 <= v <= 127):
+                lit = Cast(line=e.line, col=e.col, operand=lit,
+                           target_type=IntType(nbytes=2, signed=True, kind="int"))
+            if cote == 0:
+                return BinaryOp(line=e.line, col=e.col, op=e.op, left=lit, right=e.right)
+            return BinaryOp(line=e.line, col=e.col, op=e.op, left=e.left, right=lit)
+        return e
+
     def _plie_comparaison(self, e: BinaryOp) -> Optional[int]:
         va, vb = self._const_int_value(e.left), self._const_int_value(e.right)
         if va is None or vb is None:
             return None
+        if not _genv("V2_NO_CMP_OCTET_CALCULE_NON_TRONQUE") and not _genv("V2_NO_PLIE_CHAR_THC1"):
+            _cts = [self._const_typee(x) for x in (e.left, e.right)]
+            _hors = [c is not None and c[1] in ("u8", "s8") and not c[2]
+                     and not ((-128 <= c[0] <= 127) if c[1] == "s8" else (0 <= c[0] <= 255))
+                     for c in _cts]
+            _larg = [getattr(t, "nbytes", 2) if isinstance(t, IntType) else 2
+                     for t in (self._expr_type(e.left), self._expr_type(e.right))]
+            _u16 = any(isinstance(t, IntType) and not t.signed and t.nbytes == 2
+                       for t in (self._expr_type(e.left), self._expr_type(e.right)))
+            if any(_hors) and max(_larg) <= 2 and not _u16:
+                a_ = _cts[0][0] if _hors[0] else (va if va < 0x8000 or va > 0xFFFF else va - 0x10000)
+                b_ = _cts[1][0] if _hors[1] else (vb if vb < 0x8000 or vb > 0xFFFF else vb - 0x10000)
+                return int({"<": a_ < b_, "<=": a_ <= b_, ">": a_ > b_, ">=": a_ >= b_,
+                            "==": a_ == b_, "!=": a_ != b_}[e.op])
         if self._cmp_octet_non_signe(e):
             a_, b_ = va & 0xFF, vb & 0xFF
             return int({"<": a_ < b_, "<=": a_ <= b_, ">": a_ > b_, ">=": a_ >= b_,
@@ -4069,6 +4516,37 @@ class Codegen:
         a, b = vrai(lo), vrai(hi)
         return int(a) if a == b else None
 
+    def _adresse_constante_champ(self, e: Expr) -> Optional[int]:
+        if isinstance(e, ArrayIndex):
+            t = self._expr_type(e.array)
+            k = self._const_int_value(e.index)
+            if not isinstance(t, ArrayType) or k is None:
+                return None
+            b = self._adresse_constante_champ(e.array)
+            return None if b is None else b + k * self.w.sizeof_type(t.element)
+        if not isinstance(e, MemberAccess):
+            return None
+        st = self._struct_of_member(e)
+        if st is None or not st.fields:
+            return None
+        noms = [f.name for f in st.fields]
+        if e.field not in noms:
+            return None
+        from .ast_nodes import BitFieldType
+        if isinstance(st.fields[noms.index(e.field)].type, BitFieldType):
+            return None
+        off = self.w.field_offsets(st)[noms.index(e.field)]
+        if e.arrow:
+            b = e.obj
+            while isinstance(b, Cast) and isinstance(b.target_type, PtrType):
+                b = b.operand
+            if b is e.obj:
+                return None
+            k = self._const_int_value(b)
+            return None if k is None else k + off
+        k = self._adresse_constante_champ(e.obj)
+        return None if k is None else k + off
+
     def _const_int_value(self, e: Expr) -> Optional[int]:
         if isinstance(e, IntLiteral):
             return e.value
@@ -4090,6 +4568,10 @@ class Codegen:
             if sym is not None and getattr(sym, "enum_value", None) is not None:
                 return sym.enum_value
             return None
+        if isinstance(e, UnaryOp) and e.op == "&" and not _genv("V2_NO_OFFSETOF_CONSTANT"):
+            _a = self._adresse_constante_champ(e.operand)
+            if _a is not None:
+                return _a
         if isinstance(e, UnaryOp):
             operand = self._const_int_value(e.operand)
             if operand is None:
@@ -4222,6 +4704,12 @@ class Codegen:
             if o is None:
                 return None
             return (-o[0], _petit(-o[0]) if o[2] else "int", o[2])
+        if isinstance(e, UnaryOp) and e.op == "~" and not _genv("V2_NO_PLIE_TILDE_OCTET"):
+            o = self._const_typee(e.operand)
+            if o is not None and o[1] == "u8":
+                return ((~o[0]) & 0xFF, "u8", o[2])
+            if o is not None and o[1] == "s8":
+                return (~o[0], "s8", o[2])
         if isinstance(e, Cast) and isinstance(e.target_type, IntType) \
                 and e.target_type.nbytes == 1:
             o = self._const_typee(e.operand)
@@ -5316,10 +5804,77 @@ class Codegen:
             return e
         return BinaryOp(line=e.line, col=e.col, op=e.op, left=g, right=d)
 
+    _OPS_MIXTE = ("+", "-", "*", "/", "%", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=")
+    _OPS_COMMUTATIFS = ("+", "*", "&", "|", "^", "==", "!=")
+
+    def _signe_octet(self, x: Expr) -> Optional[bool]:
+        if isinstance(x, BinaryOp):
+            if x.op in self._OPS_MIXTE[:8] and (self._is_byte_expressible(x) or self._arbre_octet_xo(x)):
+                tid = self._binop_promoted_type_id(x.left, x.right, x.op)
+                if tid in (2, 3):
+                    return tid == 2
+            if x.op in ("<<", ">>") and not _genv("V2_NO_MIXTE_DECALAGE") \
+                    and self._const_int_value(x.left) is None and self._const_int_value(x.right) is not None:
+                return self._signe_octet(x.left)
+            return None
+        t = self._expr_type(x)
+        if isinstance(t, IntType) and t.nbytes == 1:
+            return bool(t.signed)
+        return None
+
+    @staticmethod
+    def _lit_octet_u(x) -> bool:
+        return isinstance(x, IntLiteral) and x.suffix == "U" and 0 <= x.value <= 255 \
+            and not _genv("V2_NO_LITTERAL_U_OCTET")
+
+    def _mixte_octet_u8(self, e: BinaryOp) -> BinaryOp:
+        if e.op not in self._OPS_MIXTE or _genv("V2_NO_MIXTE_OCTET_U8"):
+            return e
+        _vl, _vr = self._const_int_value(e.left), self._const_int_value(e.right)
+        if _vl is not None or _vr is not None:
+            if e.op in self._OPS_MIXTE[:8] and not _genv("V2_NO_LITTERAL_OCTET_THC1") \
+                    and (_vl is None) != (_vr is None):
+                _v = _vr if _vr is not None else _vl
+                _x = e.left if _vr is not None else e.right
+                if (128 <= _v <= 255 or self._lit_octet_u(e.right if _vr is not None else e.left)) \
+                        and self._signe_octet(_x):
+                    _c = Cast(line=getattr(_x, "line", 0), col=getattr(_x, "col", 0),
+                              target_type=IntType(nbytes=1, signed=False, kind="char"), operand=_x)
+                    if _vr is not None:
+                        return BinaryOp(line=e.line, col=e.col, op=e.op, left=_c, right=e.right)
+                    return BinaryOp(line=e.line, col=e.col, op=e.op, left=e.left, right=_c)
+            return e
+        sl, sr = self._signe_octet(e.left), self._signe_octet(e.right)
+        if sl is None or sr is None or sl == sr:
+            return e
+        u8 = IntType(nbytes=1, signed=False, kind="char")
+
+        def _cv(x):
+            return Cast(line=getattr(x, "line", 0), col=getattr(x, "col", 0), target_type=u8, operand=x)
+        if sl:
+            return BinaryOp(line=e.line, col=e.col, op=e.op, left=_cv(e.left), right=e.right)
+        if e.op in self._OPS_COMMUTATIFS:
+            return BinaryOp(line=e.line, col=e.col, op=e.op, left=_cv(e.right), right=e.left)
+        return BinaryOp(line=e.line, col=e.col, op=e.op, left=e.left, right=_cv(e.right))
+
     def _lower_binop(self, e: BinaryOp, out: list[str], temps: list,
                      result_type_override: Optional[int] = None,
                      compare_shortcircuit: bool = False,
                      force_promoted_type_id: Optional[int] = None) -> "_ExprResult":
+        if e.op in (">>", "<<") and self._const_int_value(e.right) is None \
+                and not _genv("V2_NO_DECALE_OCTET_HORS_PLAGE"):
+            _ct = self._const_typee(e.left) if self._const_int_value(e.left) is not None else None
+            if _ct is not None and _ct[1] in ("u8", "s8") and not _ct[2]:
+                _v = _ct[0] & 0xFFFF
+                if _v >= 0x8000:
+                    _v -= 0x10000
+                _g = IntLiteral(line=e.line, col=e.col, value=abs(_v), suffix="")
+                if _v < 0:
+                    _g = UnaryOp(line=e.line, col=e.col, op="-", operand=_g)
+                _dec = BinaryOp(line=e.line, col=e.col, op=e.op, left=_g, right=e.right)
+                return self._lower_expr(
+                    Cast(line=e.line, col=e.col, operand=_dec,
+                         target_type=IntType(nbytes=1, signed=(_ct[1] == "s8"), kind="char")), out, temps)
         _avant = self.__dict__.get("_operande_de_cmp", False)
         self._operande_de_cmp = e.op in ("==", "!=", "<", "<=", ">", ">=")
         try:
@@ -5328,11 +5883,48 @@ class Codegen:
         finally:
             self._operande_de_cmp = _avant
 
+    def _plier_constantes_somme(self, e: Expr) -> Expr:
+        if not isinstance(e, BinaryOp) or e.op != "+" or _genv("V2_NO_PLI_CONSTANTES_SOMME"):
+            return e
+        te = self._expr_type(e)
+        if not (isinstance(te, IntType) and te.nbytes == 2):
+            return e
+        termes: list = []
+
+        def plat(x):
+            if isinstance(x, BinaryOp) and x.op == "+" and (self._const_int_value(x.left) is not None
+                                                             or self._const_int_value(x.right) is not None):
+                plat(x.left)
+                plat(x.right)
+            else:
+                termes.append(x)
+        if self._const_int_value(e.left) is None and self._const_int_value(e.right) is None:
+            return e
+        plat(e)
+        cst = [t for t in termes if self._const_int_value(t) is not None]
+        autres = [t for t in termes if self._const_int_value(t) is None]
+        if len(cst) < 2 or not autres:
+            return e
+        for t in autres:
+            tt = self._expr_type(t)
+            if not (isinstance(tt, IntType) and tt.nbytes == 2):
+                return e
+        total = sum(self._const_int_value(t) for t in cst) & 0xFFFF
+        r = autres[0]
+        for t in autres[1:]:
+            r = BinaryOp(line=e.line, col=e.col, op="+", left=r, right=t)
+        if total:
+            r = BinaryOp(line=e.line, col=e.col, op="+", left=r,
+                         right=IntLiteral(line=e.line, col=e.col, value=total, suffix="U" if not te.signed else ""))
+        return r
+
     def _lower_binop_corps(self, e: BinaryOp, out: list[str], temps: list,
                            result_type_override: Optional[int] = None,
                            compare_shortcircuit: bool = False,
                            force_promoted_type_id: Optional[int] = None) -> "_ExprResult":
         e = self._cmp_constante_a_droite(e)
+        e = self._mixte_octet_u8(e)
+        e = self._plier_constantes_somme(e)
         direct_scalar_value = self._pending_direct_scalar_value
         self._pending_direct_scalar_value = False
         if e.op in ("&&", "||"):
@@ -6113,7 +6705,8 @@ class Codegen:
                          and not _genv("V2_NO_DECALAGE_COMPTE_HORS_TYPE"))
         if eval_right_first:
             if right_is_lit:
-                rval = self._cst_octet_brut(right_const, lit_prefix, promoted_type_id)
+                rval = self._cst_octet_brut(self._tilde_octet(e.right, right_const, promoted_type_id),
+                                            lit_prefix, promoted_type_id)
             else:
                 if is_shift and shift_count_expr:
                     rval = self._lower_shift_count(e.right, out, temps)
@@ -6126,7 +6719,8 @@ class Codegen:
                 elif is_shift and not _genv("V2_NO_DECALAGE_GAUCHE_CST_PREFIXE"):
                     lval = self._gauche_cst_decalage(left_const, promoted_type_id)
                 else:
-                    lval = self._cst_octet_brut(left_const, lit_prefix, promoted_type_id)
+                    lval = self._cst_octet_brut(self._tilde_octet(e.left, left_const, promoted_type_id),
+                                            lit_prefix, promoted_type_id)
             else:
                 lval = self._lower_operand(e.left, out, temps, force_promoted_type_id)
         else:
@@ -6136,11 +6730,13 @@ class Codegen:
                 elif is_shift and not _genv("V2_NO_DECALAGE_GAUCHE_CST_PREFIXE"):
                     lval = self._gauche_cst_decalage(left_const, promoted_type_id)
                 else:
-                    lval = self._cst_octet_brut(left_const, lit_prefix, promoted_type_id)
+                    lval = self._cst_octet_brut(self._tilde_octet(e.left, left_const, promoted_type_id),
+                                            lit_prefix, promoted_type_id)
             else:
                 lval = self._lower_operand(e.left, out, temps, force_promoted_type_id)
             if right_is_lit:
-                rval = self._cst_octet_brut(right_const, lit_prefix, promoted_type_id)
+                rval = self._cst_octet_brut(self._tilde_octet(e.right, right_const, promoted_type_id),
+                                            lit_prefix, promoted_type_id)
             else:
                 if is_shift and shift_count_expr:
                     rval = self._lower_shift_count(e.right, out, temps)
@@ -6412,6 +7008,19 @@ class Codegen:
                     else:
                         self._lower_expr_into_preallocated_temp(_x, _t, out, temps)
                 out.append(f"{_BINOP_MAP.get(e.op, e.op)},T{right_tid},T{left_tid},T{tid}\n")
+                return f"T{tid}"
+            if left_tid is not None and right_tid is not None \
+                    and self._expr_has_call(e.left) and self._expr_has_call(e.right) \
+                    and not _genv("V2_NO_PREALLOUE_ARITH_POIDS_APPELS") \
+                    and self._gauche_dabord_appels(e):
+                for _x, _t in ((e.left, left_tid), (e.right, right_tid)):
+                    if (self._is_simple_value_expr(_x)
+                            or self._is_widening_cast_operand(_x, promoted_type_id)):
+                        _v = self._lower_expr(_x, out, temps)
+                        out.append(f"=,T{_t},{_v.value},T{_t}\n")
+                    else:
+                        self._lower_expr_into_preallocated_temp(_x, _t, out, temps)
+                out.append(f"{_BINOP_MAP.get(e.op, e.op)},T{left_tid},T{right_tid},T{tid}\n")
                 return f"T{tid}"
             if right_const is not None:
                 right_ref = self._lower_const_int_value(right_const, lit_prefix, promoted_type_id).value
@@ -6802,7 +7411,41 @@ class Codegen:
             self.__dict__.setdefault("_conso_octet", set()).add(
                 (id(valeur.left), id(valeur.right)))
 
+    def _cible_champ_de_bits(self, t) -> bool:
+        if not isinstance(t, MemberAccess):
+            return False
+        st = self._struct_of_member(t)
+        if st is None or not st.fields:
+            return False
+        info = self._find_struct_field(st, t.field)
+        from .ast_nodes import BitFieldType
+        return info is not None and isinstance(info[0].type, BitFieldType)
+
+    @staticmethod
+    def _sans_effet(e) -> bool:
+        import dataclasses as _dc
+        if isinstance(e, (Call, Assignment)):
+            return False
+        if isinstance(e, UnaryOp) and e.op in ("++", "--"):
+            return False
+        if _dc.is_dataclass(e) and isinstance(e, Expr):
+            for f in _dc.fields(e):
+                v = getattr(e, f.name, None)
+                for x in (v if isinstance(v, list) else [v]):
+                    if isinstance(x, Expr) and not Codegen._sans_effet(x):
+                        return False
+        return True
+
     def _lower_assign(self, e: Assignment, out: list[str], temps: list) -> "_ExprResult":
+        if e.op != "=" and self._cible_champ_de_bits(e.target):
+            if not self._sans_effet(e.target):
+                raise CodegenError("composé sur un champ de bits dont l'adresse a un effet de bord")
+            import dataclasses as _dc
+            _bin = BinaryOp(op=e.op[:-1], left=e.target, right=e.value, line=e.line, col=e.col,
+                            type=getattr(e.target, "type", None))
+            return self._lower_assign(_dc.replace(e, op="=", value=_bin), out, temps)
+        if e.op == "=" and self._cible_champ_de_bits(e.value):
+            e.value._bf_direct = True
         if e.op == "=" and isinstance(e.value, BinaryOp) and e.value.op in ("&", "|"):
             self._marquer_conso_octet(e.value, self._lvalue_type(e.target))
         if e.op == "=" and isinstance(e.value, Call) and isinstance(e.value.func, Identifier) \
@@ -7712,6 +8355,8 @@ class Codegen:
             if not idx_type.signed or gros or not exterieur:
                 return TYPE_U32
             return TYPE_INT
+        if isinstance(idx_type, IntType) and idx_type.nbytes == 4 and not _genv("V2_NO_INDEX_32"):
+            return TYPE_U32
         return TYPE_INT
 
     def _index_offset_type_id(self, index_expr: Expr, elem_size: int) -> int:
@@ -7723,6 +8368,8 @@ class Codegen:
         if isinstance(idx_type, IntType) and idx_type.nbytes == 2:
             if idx_type.signed and _genv("V2_INDEX_SIGNE_16"):
                 return TYPE_INT
+            return TYPE_U32
+        if isinstance(idx_type, IntType) and idx_type.nbytes == 4 and not _genv("V2_NO_INDEX_32"):
             return TYPE_U32
         return TYPE_INT
 
@@ -8228,6 +8875,8 @@ class Codegen:
         elif isinstance(idx_type, IntType) and idx_type.nbytes == 2:
             idx_base_type = (TYPE_INT if idx_type.signed and _genv("V2_INDEX_SIGNE_16")
                              else TYPE_U32)
+        elif isinstance(idx_type, IntType) and idx_type.nbytes == 4 and not _genv("V2_NO_INDEX_32"):
+            idx_base_type = TYPE_U32
         else:
             idx_base_type = TYPE_INT
         if elem_size > 1:
@@ -8497,6 +9146,21 @@ class Codegen:
         return "#U1"
 
     def _lower_inc_dec(self, e: UnaryOp, out: list[str], temps: list) -> "_ExprResult":
+        if self._cible_champ_de_bits(e.operand):
+            if not self._sans_effet(e.operand):
+                raise CodegenError("++/-- sur un champ de bits dont l'adresse a un effet de bord")
+            _t = getattr(e.operand, "type", None)
+            _un = IntLiteral(value=1, line=e.line, col=e.col, type=IntType())
+            _bin = BinaryOp(op="+" if e.op == "++" else "-", left=e.operand, right=_un,
+                            line=e.line, col=e.col, type=_t)
+            _asg = Assignment(op="=", target=e.operand, value=_bin, line=e.line, col=e.col, type=_t)
+            if not e.postfix:
+                return self._lower_assign(_asg, out, temps)
+            _old = self._lower_expr(e.operand, out, temps)
+            _tid = self._alloc(out, self.w.type_id(_t) if _t is not None else TYPE_INT)
+            out.append(f"=,T{_tid},{_old.value},T{_tid}\n")
+            self._lower_assign(_asg, out, temps)
+            return _ExprResult(value=f"T{_tid}", type_tag=f"T{_tid}")
         op = "+=" if e.op == "++" else "-="
         target = e.operand
         if isinstance(target, MemberAccess):
@@ -8869,9 +9533,12 @@ class Codegen:
                 out.append(f"ADDR,@_{arg.name},,T{addr_tid}\n")
                 out.append(f"CARG,T{addr_tid}\n")
             else:
-                arg_val = self._lower_call_arg(
-                    self._unwrap_redundant_call_arg_cast(arg, formal), out, temps
-                )
+                _arg_u = self._unwrap_redundant_call_arg_cast(arg, formal)
+                arg_val = self._lower_call_arg(_arg_u, out, temps)
+                if isinstance(_arg_u, Call) and id(_arg_u) in self._call_agg_buf \
+                        and not _genv("V2_NO_CARG_AGREGAT_TAMPON"):
+                    out.append(f"CARG,T{self._call_agg_buf[id(_arg_u)][0]}\n")
+                    continue
                 out.append(f"CARG,{arg_val.value}\n")
         if _agg_buf is not None:
             _pid = self._alloc(out, self.w.type_id(PtrType(target=_ret_agg)))
@@ -8882,6 +9549,10 @@ class Codegen:
         if _agg_dest is not None:
             if _agg_dest == "P1":
                 _agg_adr = "P1"
+            elif isinstance(_agg_dest, str) and _agg_dest.startswith("I"):
+                _pid = self._alloc(out, self.w.type_id(PtrType(target=_ret_agg)))
+                out.append(f"ADDR,{_agg_dest},,T{_pid}\n")
+                _agg_adr = f"T{_pid}"
             else:
                 _agg_adr = self._lower_expr(
                     UnaryOp(line=e.line, col=e.col, op="&", operand=_agg_dest),
@@ -9364,6 +10035,17 @@ class Codegen:
                 and isinstance(e.operand, BinaryOp)
                 and isinstance(operand_type, IntType)
                 and operand_type.nbytes == 4):
+            inner = self._lower_expr(e.operand, out, temps)
+            out.append(f"=,T{cast_tid},{inner.value},T{cast_tid}\n")
+            return _ExprResult(value=f"T{cast_tid}", type_tag=f"T{cast_tid}")
+        if (isinstance(e.target_type, PtrType)
+                and isinstance(e.operand, BinaryOp)
+                and e.operand.op in ("+", "-")
+                and isinstance(operand_type, PtrType)
+                and (_genv("V2_NO_CAST_PTR_OCTET_REPLI")
+                     or getattr(operand_type, "target", None) is None
+                     or self.w.sizeof_type(operand_type.target) > 1)
+                and not _genv("V2_NO_CAST_PTR_ARITH_ECHELLE")):
             inner = self._lower_expr(e.operand, out, temps)
             out.append(f"=,T{cast_tid},{inner.value},T{cast_tid}\n")
             return _ExprResult(value=f"T{cast_tid}", type_tag=f"T{cast_tid}")

@@ -181,8 +181,11 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
     loaded = {raw["id"]: (raw, None) for _, raw in project.by_type["sprite"]}
     mode = default_mode or project.settings["spriteMode"]
     settings = project.settings
-    player_sheet = None if logo else scene.get("playerSpriteSheetId") or settings["defaultPlayerSprites"].get(scene["type"])
-    if not logo and player_sheet not in loaded:
+    # LOGO and FIGHTING have no GB Studio player to draw: the fight draws its
+    # fighters, so a project needs no default player sprite for that type.
+    no_player = logo or scene["type"] == "FIGHTING"
+    player_sheet = None if no_player else scene.get("playerSpriteSheetId") or settings["defaultPlayerSprites"].get(scene["type"])
+    if not no_player and player_sheet not in loaded:
         raise CompileError(f"{where}: player sprite sheet {player_sheet!r} unknown "
                            "(GB Studio would use the first sheet silently)")
     fight = None
@@ -215,14 +218,17 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
     # data_manager.c: spritesheet_none, memset PLAYER.animations to zero.
     # Keep actor 0 for the camera/scene transition, with zero hardware tiles.
     from .native_color import is_native
-    sheets = (NgpcSheet("spritesheet_none", mode, (), ((),), (0,), ((0, 0),) * 8),) if logo else tuple(ngpc_sheet(*loaded[s], mode, where=f"{where}, sprite {loaded[s][0]['name']}",
+    sheets = (NgpcSheet("spritesheet_none", mode, (), ((),), (0,), ((0, 0),) * 8),) if no_player else tuple(ngpc_sheet(*loaded[s], mode, where=f"{where}, sprite {loaded[s][0]['name']}",
                              mono=settings["colorMode"] == "mono", native=is_native(project, s))
                    for s in sheet_ids)
     if settings["startDirection"] not in DIRECTIONS:
         raise CompileError(f"settings: start direction {settings['startDirection']!r} (GB Studio would use down)")
+    # Menu Scene Type (menu_scene.py): menu_screen_init hides the player, before the init script.
+    from .menu_scene import SCENE_TYPE as MENU_SCREEN
     engine = [{"sheet": 0, "x": tile_to_subpx(settings["startX"]),
                "y": tile_to_subpx(settings["startY"]),
-               "dir": DIRECTIONS[settings["startDirection"]], "flags": COLLISION,
+               "dir": DIRECTIONS[settings["startDirection"]],
+               "flags": COLLISION | (0x02 if scene["type"] == MENU_SCREEN else 0),   # .ACTOR_FLAG_HIDDEN
                "anim_tick": settings["startAnimSpeed"], "move_speed": px_to_subpx(settings["startMoveSpeed"])}]
     for actor in actors:
         flags = PINNED if actor["isPinned"] else COLLISION
@@ -234,7 +240,8 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
                        "anim_tick": actor["animSpeed"], "move_speed": px_to_subpx(actor["moveSpeed"])})
     # LOGO does not load bounds in GBVM. Bound-dependent player scripts are
     # refused by the emitter; no collision state uses this placeholder.
-    boxes = {None: (0, 0, 0, 0)} if logo else {s: sheet_bounds(loaded[s][0], f"{where}, sprite {loaded[s][0]['name']}") for s in sheet_ids}
+    boxes = {None: (0, 0, 0, 0)} if no_player else {}
+    boxes.update({s: sheet_bounds(loaded[s][0], f"{where}, sprite {loaded[s][0]['name']}") for s in sheet_ids if s is not None})
     compiled_projectiles = None
     if projectiles:
         from .projectiles import build_projectile_assets
@@ -302,6 +309,11 @@ def build_engine_scene(project, scene, default_mode=None, sprite_switches=(), em
     if "second_background" in extension:
         from .second_background import compile_second_background
         config = extension["second_background"]
+        if fight is not None:
+            # The bars' plane belongs to the fight (fight_scene.c: the bars, the pictures of the shots, its own cuts):
+            # it never scrolls, loops or goes behind, whatever the planes of the scene say. Streaming it as the camera
+            # moves only costs time (measured: up to 24000 cycles a frame) and could cover those pictures.
+            config = {**config, "scroll_x": "fixed", "scroll_y": "fixed", "loop_x": False, "loop_y": False, "behind": False}
         front_source = background_source(project, {**scene, "backgroundId": config["background_id"],
                                                   "name": scene["name"] + ".second_background"})
         # Native colours on either plane: a native image's backdrop pixels (its

@@ -73,7 +73,48 @@ def is_field_visible(field, args, ignore=()):
     return ok
 
 
-def _field(command, name):
+def _undefined(value):
+    return isinstance(value, dict) and "__undef__" in value     # plugin_bridge.cjs encode(undefined)
+
+
+def plugin_fields_lookup(event):
+    """handlerCommon.ts buildFieldsLookup on a plugin event's fields, as the bridge sends them
+    (plugins.py PluginBridge.events): GB Studio rewrites a plugin event's actor, variable and
+    value fields in a custom script exactly as a built-in event's."""
+    lookup = {}
+
+    def build(fields):
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            kind = None if _undefined(field.get("type")) else field.get("type")
+            if kind == "group" and isinstance(field.get("fields"), list):
+                build(field["fields"])
+            elif isinstance(field.get("key"), str) and field["key"]:
+                kept = {"type": kind}
+                if "conditions" in field and not _undefined(field["conditions"]):
+                    kept["conditions"] = field["conditions"]
+                lookup[field["key"]] = kept
+    build(event.get("fields") or [])
+    return lookup
+
+
+def plugin_fields(b, command):
+    """The fields lookup of a plugin event (eventHandlers[id]: a plugin's handler replaces a
+    built-in one of the same id), None for a built-in event."""
+    plugins = b.options["pluginEvents"] if "pluginEvents" in b.options else {}
+    bridge = plugins.get(command)
+    if bridge is None:
+        return None
+    cache = bridge.__dict__.setdefault("fields_lookup", {})
+    if command not in cache:
+        cache[command] = plugin_fields_lookup(bridge.events_by_id.get(command) or {})
+    return cache[command]
+
+
+def _field(command, name, plugin=None):
+    if plugin is not None:
+        return plugin.get(name)
     event = event_fields().get(command)
     return None if event is None else event["fields"].get(name)
 
@@ -82,34 +123,34 @@ def _is_union(value, kind):
     return isinstance(value, dict) and "type" in value and value["type"] == kind
 
 
-def is_variable_field(command, name, args):
-    field = _field(command, name)
+def is_variable_field(command, name, args, plugin=None):
+    field = _field(command, name, plugin)
     return (field is not None and (field["type"] == "variable" or _is_union(args.get(name), "variable"))
             and is_field_visible(field, args, (SECTION_TAB_KEY,)))
 
 
-def is_actor_field(command, name, args):
+def is_actor_field(command, name, args, plugin=None):
     if name.startswith("$actor["):
         return True
-    field = _field(command, name)
+    field = _field(command, name, plugin)
     return field is not None and field["type"] == "actor" and is_field_visible(field, args, (SECTION_TAB_KEY,))
 
 
-def is_property_field(command, name, args):
-    field = _field(command, name)
+def is_property_field(command, name, args, plugin=None):
+    field = _field(command, name, plugin)
     return (field is not None and (field["type"] == "property" or _is_union(args.get(name), "property"))
             and is_field_visible(field, args, (SECTION_TAB_KEY,)))
 
 
-def is_script_value_field(command, name, args):
+def is_script_value_field(command, name, args, plugin=None):
     if name.startswith("$variable["):
         return True
-    field = _field(command, name)
+    field = _field(command, name, plugin)
     return field is not None and field["type"] == "value" and is_field_visible(field, args, (SECTION_TAB_KEY,))
 
 
-def is_data_table_field(command, name, args):
-    field = _field(command, name)
+def is_data_table_field(command, name, args, plugin=None):
+    field = _field(command, name, plugin)
     return field is not None and field["type"] == "dataTable" and is_field_visible(field, args, (SECTION_TAB_KEY,))
 
 
@@ -204,14 +245,15 @@ def compile_custom_event_script(b, custom_event_id, bindings=None):
             return event
         e = {**event, "args": dict(event["args"])}
         command = e["command"]
+        plugin = plugin_fields(b, command)
         for name in list(e["args"]):
             value = e["args"][name]
-            if is_variable_field(command, name, e["args"]):
+            if is_variable_field(command, name, e["args"], plugin):
                 if _is_union(value, "variable") and value.get("value") and is_variable_custom_event(value["value"]):
                     e["args"][name] = {**value, "value": get_arg("variable", value["value"])}
                 elif isinstance(value, str) and is_variable_custom_event(value):
                     e["args"][name] = get_arg("variable", value)
-            if is_property_field(command, name, e["args"]):
+            if is_property_field(command, name, e["args"], plugin):
                 def replace_property(p):
                     actor = re.sub(r":.*", "", p)
                     if actor == "player":
@@ -224,9 +266,9 @@ def compile_custom_event_script(b, custom_event_id, bindings=None):
                     e["args"][name] = {**value, "value": replace_property(value["value"])}
                 elif isinstance(value, str):
                     e["args"][name] = replace_property(value)
-            if is_actor_field(command, name, e["args"]) and isinstance(value, str):
+            if is_actor_field(command, name, e["args"], plugin) and isinstance(value, str):
                 e["args"][name] = get_arg("actor", value)
-            if is_script_value_field(command, name, e["args"]) and is_script_value(value):
+            if is_script_value_field(command, name, e["args"], plugin) and is_script_value(value):
                 def leaf(val):
                     if val.get("type") == "variable":
                         if is_variable_custom_event(val.get("value")):
@@ -241,7 +283,7 @@ def compile_custom_event_script(b, custom_event_id, bindings=None):
                             return {**val, "target": arg["symbol"], "value": arg}
                     return val
                 e["args"][name] = map_script_value_leaf_nodes(value, leaf)
-            if is_data_table_field(command, name, e["args"]):
+            if is_data_table_field(command, name, e["args"], plugin):
                 raise CompileError(f"{command}.{name}: data table fields are not delivered yet")
         return e
 

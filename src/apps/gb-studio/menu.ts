@@ -385,6 +385,14 @@ const buildMenu = async ({
             notifyListeners("section", "settings");
           },
         },
+        {
+          // NgpCraft: the fighters of FIGHTING scenes.
+          label: l10n("MENU_FIGHTERS"),
+          accelerator: "CommandOrControl+9",
+          click: () => {
+            notifyListeners("section", "fighters");
+          },
+        },
         { type: "separator" },
         {
           label: l10n("MENU_THEME"),

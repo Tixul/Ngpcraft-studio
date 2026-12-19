@@ -209,15 +209,20 @@ const ErrorTile = styled.div`
 
 interface NgpcPaletteErrorsOverlayProps {
   backgroundId: string;
+  // Native whatever its setting (the stage of a fight).
+  native?: boolean;
 }
 
 // Red squares on the tiles the V3 cannot colour (more than 3 colours plus
 // the backdrop, or beyond 16 palettes). Scene pixel coordinates.
 export const NgpcPaletteErrorsOverlay = ({
   backgroundId,
+  native: forced,
 }: NgpcPaletteErrorsOverlayProps) => {
-  const native = useAppSelector((state) =>
-    isNgpcNativeBackground(state.ngpcraft.extension, backgroundId),
+  const native = useAppSelector(
+    (state) =>
+      !!forced ||
+      isNgpcNativeBackground(state.ngpcraft.extension, backgroundId),
   );
   const errors = useAppSelector(
     (state) => state.ngpcraft.palettePlans[backgroundId]?.plan?.errors,

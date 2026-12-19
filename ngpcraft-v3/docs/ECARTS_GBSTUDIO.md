@@ -788,3 +788,50 @@ moins compile exactement comme avant. Dans un tel jeu « large » :
 
 **Adapter le tuto** : rien pour une scène de 255 tuiles ou moins. Pour une
 scène plus grande, préférer les tuiles ou les pixels aux sous-pixels.
+
+
+---
+
+## 28. Plugins moteur : neuf pris en charge sur la NGPC, les autres refusés — ✅ (2026-12-19)
+
+Un plugin moteur de GB Studio contient du code C écrit pour le Game Boy : il ne peut pas tourner tel quel
+sur la NGPC. NgpCraft en a **traduit huit** et **assemble** les scènes d'un neuvième, Continuous Scene. On les installe comme dans GB Studio : le dossier du plugin, sans
+modification, dans `plugins/` du projet. Le compilateur reconnaît chaque fichier moteur à son contenu exact
+et remplace le plugin par sa version NGPC. Les événements, réglages et scripts du projet ne changent pas.
+
+| Plugin | Version reconnue | Limites sur NGPC |
+|---|---|---|
+| Platformer+ (becomingplural) | `eb7488b` | scripts d'état du plugin refusés ; jeu avec une scène de plus de 255 tuiles refusé |
+| Shmup Reloaded (Shin) | v1.2 | jeu avec une scène de plus de 255 tuiles refusé |
+| CustomProjectile | 1.3.1 | réglages sans projectile refusés ; jeu avec une scène de plus de 255 tuiles refusé |
+| Actors Pass Through Actors (Shin) | 3.0 | seule la valeur 0 est acceptée : une autre valeur, ou un script qui l'écrit, est refusé |
+| Camera Ex (Mico27) | 1.0.2 | jeu avec une scène de plus de 255 tuiles refusé ; scripts qui écrivent ses champs moteur refusés |
+| Collision Ex (Mico27) | 4.3.10 | *Tile Enter* et *Get Tile Collision* refusés en scène Point & Click ; jeu avec une scène de plus de 255 tuiles refusé |
+| Fade Street (Mico27) | 4.3.4 | mode monochrome, événement de volume et couleurs automatiques refusés |
+| Menu Scene Type (Zone Booth / kinostl) | 1.0.0 | zones de texte (*Prepare/Define Text Area*) refusées pour l'instant ; jeu avec une scène de plus de 255 tuiles refusé |
+| Continuous Scene (Mico27) | 4.3.9 | les scènes reliées deviennent **une seule scène** à la compilation (voir ci-dessous) |
+
+Un plugin modifié, d'une autre version ou absent de cette liste est **refusé à la compilation**. Le message
+nomme le fichier qui diffère. Les variantes prévues par un plugin pour cohabiter avec Continuous Scene,
+MetaTile, ScreenScroll, etc. ne sont pas traduites.
+
+**Continuous Scene (Mico27)** réécrit le défilement du Game Boy pour coudre les scènes voisines pendant le
+jeu. Sur NGPC, une scène peut faire jusqu'à 4 095 tuiles par axe (§27) : à la compilation, NgpCraft **assemble
+les scènes reliées en une seule scène**, dans une copie du projet (le projet de l'éditeur ne change pas).
+- Liens lus : *Auto Connect Continuous Scene* (scènes placées comme dans la vue du monde de l'éditeur) et
+  *Set Continuous Scene* dans le *On Init* d'une scène.
+- Image, couleurs de tuiles, collisions, acteurs et déclencheurs de chaque scène sont posés à leur place.
+  Les positions écrites par les scripts d'une scène (déplacer un acteur, caméra, *Replace Tile*,
+  *If Actor At Position*) et les *Change Scene* vers elle sont décalées ; *Store Position* rend la position dans
+  le repère de la scène d'origine.
+- *On Init* identiques (le cas courant) : exécuté une fois. Différents : celui de la scène où le jeu entre,
+  puis celui de chaque scène quand le joueur y passe (une bande de déclencheurs le long de ses bords).
+- **Différences visibles** : tous les acteurs de la région sont présents en même temps ; les tuiles de toutes
+  les scènes forment un seul décor ; au-delà de 255 tuiles, les plugins marqués « plus de 255 tuiles
+  refusé » ne peuvent pas être utilisés dans le même jeu.
+- **Refusé** : monde qui boucle, *Remove Continuous Scene*, *Get Scroll Offset*, *If Current Scene Is* sur une
+  scène reliée, scènes reliées de types, palettes, parallaxe ou sprite de joueur différents, limites de
+  défilement ou réglages NGPC sur une scène reliée, entrées dans des scènes dont les *On Init* diffèrent.
+
+Le gestionnaire de plugins de l'éditeur ne liste pas le dépôt de GB Studio : la plupart de ses plugins moteur
+ne compileraient pas. Détail technique et bancs : `docs/M8_PLUGINS_TRADUITS.md`.

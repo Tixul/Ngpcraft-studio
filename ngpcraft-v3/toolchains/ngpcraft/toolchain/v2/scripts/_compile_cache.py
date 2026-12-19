@@ -76,11 +76,38 @@ def cle_compilateur() -> str:
         _CLE_COMPILO = h.hexdigest()[:16]
     return _CLE_COMPILO
 
+_ESSAIS, _PAUSE = 200, 0.005
+
+def _lire_cache(chemin: str) -> str:
+    import time
+    for i in range(_ESSAIS):
+        try:
+            with open(chemin, encoding="latin-1") as f:
+                return f.read()
+        except PermissionError:
+            if i == _ESSAIS - 1:
+                raise
+            time.sleep(_PAUSE)
+
 def _ecrire_atomique(chemin: str, texte: str) -> None:
+    import threading
+    import time
     os.makedirs(os.path.dirname(chemin), exist_ok=True)
-    tmp = f"{chemin}.{os.getpid()}.tmp"
+    tmp = f"{chemin}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", newline="", encoding="latin-1") as f:
         f.write(texte)
+    for _ in range(_ESSAIS):
+        try:
+            os.replace(tmp, chemin)
+            return
+        except PermissionError:
+            if os.path.exists(chemin):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return
+            time.sleep(_PAUSE)
     os.replace(tmp, chemin)
 
 def _preparer(args):
@@ -105,13 +132,25 @@ def _compiler_vraiment(args, txt, fichier):
     from src.frontend.codegen import generate
     import module_asm
     ast = parse(txt, src)
-    asm = module_asm.tac_to_asm(generate(ast, analyze(ast).symtab), nom)
+    tac = generate(ast, analyze(ast).symtab)
+    from src.frontend import avert_octets
+    avert = avert_octets.analyser(tac, src)
+    _afficher_avert(avert)
+    asm = module_asm.tac_to_asm(tac, nom)
     if not _src_inchange():
         return asm
     _ecrire_atomique(fichier[:-4] + ".slots.json",
                      json.dumps(module_asm.CARTE_SLOTS_TEMPS))
+    _ecrire_atomique(fichier[:-4] + ".avert.txt", "\n".join(avert))
     _ecrire_atomique(fichier, asm)
     return asm
+
+def _afficher_avert(lignes) -> None:
+    if os.environ.get("V2_NO_AVERT_OCTETS", "") == "1":
+        return
+    for l in lignes:
+        if l.strip():
+            sys.stderr.write(l + "\n")
 
 def _compiler_un(args):
     src = args[0]
@@ -119,7 +158,10 @@ def _compiler_un(args):
         return open(src, encoding="latin-1").read().replace("\r\n", "\n"), True
     txt, fichier = _preparer(args)
     if os.path.exists(fichier):
-        return open(fichier, encoding="latin-1").read(), True
+        _av = fichier[:-4] + ".avert.txt"
+        if os.path.exists(_av):
+            _afficher_avert(_lire_cache(_av).splitlines())
+        return _lire_cache(fichier), True
     return _compiler_vraiment(args, txt, fichier), False
 
 def _carte_un(args):
@@ -130,10 +172,9 @@ def _carte_un(args):
         txt, fichier = _preparer(args)
         carte = fichier[:-4] + ".slots.json"
         if os.path.exists(fichier) and os.path.exists(carte):
-            return (open(fichier, encoding="latin-1").read(),
-                    json.load(open(carte, encoding="latin-1")))
+            return _lire_cache(fichier), json.loads(_lire_cache(carte))
         asm = _compiler_vraiment(args, txt, fichier)
-        return asm, json.load(open(carte, encoding="latin-1"))
+        return asm, json.loads(_lire_cache(carte))
     except Exception as e:
         return None, f"{type(e).__name__}: {str(e)[:120]}"
 
@@ -216,7 +257,7 @@ def assembler(asm: str, nom_fichier: str) -> str:
                         + asm).encode("utf-8", "surrogateescape"))
     fichier = os.path.join(CACHE, "obj", h.hexdigest()[:32] + ".t9obj")
     if os.path.exists(fichier):
-        return open(fichier, encoding="latin-1").read()
+        return _lire_cache(fichier)
     _chemins()
     from asm900.assembler import assemble_to_json
     obj = assemble_to_json(asm, nom_fichier)

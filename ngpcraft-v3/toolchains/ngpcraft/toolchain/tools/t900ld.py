@@ -57,9 +57,188 @@ def _extract_block(text: str, keyword: str) -> str:
         i += 1
     return text[start:i - 1]
 
+class PlanTulink:
+
+    def __init__(self, regions, sorties, affectations):
+        self.regions = regions
+        self.sorties = sorties
+        self.affectations = affectations
+
+def _parse_lcf_tulink(text: str):
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    regions = {}
+    for m in re.finditer(r"(\w+)\s*(?:\(\s*\w+\s*\))?\s*:\s*org\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*"
+                         r"len\s*=\s*(0x[0-9a-fA-F]+|\d+)", _extract_block(text, "memory")):
+        regions[m.group(1)] = MemoryRegion(name=m.group(1), org=int(m.group(2), 0), length=int(m.group(3), 0))
+    corps = _extract_block(text, "sections")
+    sorties, affect = [], []
+    i = 0
+    rx_sortie = re.compile(r"\s*(\w+)((?:\s+(?:org|addr)\s*=\s*[^:{};]+?)*)\s*:\s*\{([^}]*)\}", re.S)
+    rx_aff = re.compile(r"\s*(\w+)\s*=\s*([^;]+);", re.S)
+    while i < len(corps):
+        if not corps[i:].strip():
+            break
+        m = rx_sortie.match(corps, i)
+        if m:
+            attrs = m.group(2)
+            mo = re.search(r"\borg\s*=\s*(.+?)(?=\s+addr\s*=|$)", attrs.strip(), re.S)
+            ma = re.search(r"\baddr\s*=\s*(.+?)(?=\s+org\s*=|$)", attrs.strip(), re.S)
+            filtres = [f.lower() for f in re.findall(r"\*\s*\(\s*([\w*]+)\s*\)", m.group(3))]
+            sorties.append((m.group(1), mo.group(1).strip() if mo else None,
+                            ma.group(1).strip() if ma else None, filtres))
+            i = m.end()
+            continue
+        m = rx_aff.match(corps, i)
+        if m:
+            affect.append((m.group(1), " ".join(m.group(2).split())))
+            i = m.end()
+            continue
+        return None
+    if not regions or not sorties:
+        return None
+    return PlanTulink(regions, sorties, affect)
+
+def _eval_lcf(expr: str, info: dict, symboles: dict) -> int:
+    toks = re.findall(r"0x[0-9a-fA-F]+|[0-9][0-9a-fA-F]*[hH]\b|\d+|[A-Za-z_][\w.$]*|[()+\-*/]", expr)
+    if "".join(toks) != re.sub(r"\s+", "", expr):
+        raise ValueError(f"expression .lcf illisible : {expr!r}")
+    pos = [0]
+
+    def voir():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def prendre():
+        t = voir()
+        pos[0] += 1
+        return t
+
+    def primaire():
+        t = prendre()
+        if t is None:
+            raise ValueError(f"expression .lcf incomplète : {expr!r}")
+        if t == "(":
+            v = somme()
+            if prendre() != ")":
+                raise ValueError(f"parenthèse manquante : {expr!r}")
+            return v
+        if t == "-":
+            return -primaire()
+        if t == "+":
+            return primaire()
+        if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", t):
+            return int(t, 0)
+        if re.fullmatch(r"[0-9][0-9a-fA-F]*[hH]", t):
+            return int(t[:-1], 16)
+        if t.lower() in ("org", "addr", "sizeof") and voir() == "(":
+            prendre()
+            nom = prendre()
+            if prendre() != ")":
+                raise ValueError(f"{t}( ) mal formé : {expr!r}")
+            if nom not in info:
+                raise ValueError(f"{t}({nom}) : sortie inconnue ou pas encore placée")
+            return info[nom][{"org": 0, "addr": 1, "sizeof": 2}[t.lower()]]
+        if t in symboles:
+            return symboles[t]
+        raise ValueError(f"symbole inconnu dans le .lcf : {t!r}")
+
+    def produit():
+        v = primaire()
+        while voir() in ("*", "/"):
+            op = prendre()
+            w = primaire()
+            v = v * w if op == "*" else v // w
+        return v
+
+    def somme():
+        v = produit()
+        while voir() in ("+", "-"):
+            op = prendre()
+            w = produit()
+            v = v + w if op == "+" else v - w
+        return v
+
+    v = somme()
+    if voir() is not None:
+        raise ValueError(f"expression .lcf : reste {toks[pos[0]:]} dans {expr!r}")
+    return v
+
+def _placer_tulink(plan, all_sections, sections_by_type, errors) -> dict:
+    info = {}
+    prec = None
+    nommees = {f for (_, _, _, fl) in plan.sorties for f in fl if f != "*"}
+    for nom, e_org, e_addr, filtres in plan.sorties:
+        try:
+            org = (_eval_lcf(e_org, info, {}) if e_org is not None
+                   else (info[prec][0] + info[prec][2] if prec else 0))
+        except ValueError as e:
+            errors.append(f"LCF {nom} org : {e}")
+            return info
+        a_place = []
+        for f in filtres:
+            if f == "*":
+                a_place.extend(s for s in all_sections if s.name not in nommees and s.link_addr is None
+                               and s.stype in ("code", "romdata"))
+            else:
+                a_place.extend(s for s in sections_by_type.get(f, []) if s.link_addr is None)
+        cur = org
+        a_grp = max([1] + [max(1, s.align) for s in a_place if s.org is None])
+        for sec in a_place:
+            if sec.org is not None:
+                sec.link_addr = sec.org
+                continue
+            a = max(1, sec.align)
+            if cur % a:
+                cur += a - (cur % a)
+            sec.link_addr = cur
+            cur += len(sec.data)
+        taille = cur - org
+        try:
+            addr = _eval_lcf(e_addr, info, {}) if e_addr is not None else org
+        except ValueError as e:
+            errors.append(f"LCF {nom} addr : {e}")
+            return info
+        if addr != org:
+            if addr % a_grp:
+                addr += a_grp - addr % a_grp
+            base = min([s_.link_addr for s_ in a_place if s_.org is None] or [org])
+            for sec in a_place:
+                if sec.org is None:
+                    sec.ram_addr = addr + (sec.link_addr - base)
+        info[nom] = (org, addr, taille)
+        prec = nom
+    occupe = sorted((s_.link_addr, s_.link_addr + len(s_.data)) for s_ in all_sections
+                    if s_.link_addr is not None and len(s_.data))
+    for sec in all_sections:
+        if sec.link_addr is not None:
+            continue
+        if sec.org is not None:
+            sec.link_addr = sec.org
+            continue
+        reg = plan.regions.get("rom" if sec.stype in ("code", "romdata") else "ram")
+        if reg is None:
+            continue
+        a = max(1, sec.align)
+        cur = reg.org
+        for d, f in occupe:
+            if cur % a:
+                cur += a - cur % a
+            if cur + len(sec.data) <= d:
+                break
+            cur = max(cur, f)
+        if cur % a:
+            cur += a - cur % a
+        if cur + len(sec.data) > reg.org + reg.length:
+            errors.append(f"LCF : section {sec.name} ({sec.source}) : plus de place dans {reg.name}")
+            continue
+        sec.link_addr = cur
+        occupe = sorted(occupe + [(cur, cur + len(sec.data))])
+    return info
+
 def parse_lcf(path: str):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
+    brut = text
 
     text = re.sub(r'#[^\n]*', '', text)
 
@@ -105,6 +284,10 @@ def parse_lcf(path: str):
         if gm:
             globals_[gm.group(1)] = int(gm.group(2), 0)
 
+    if (not regions or not rules) and not os.environ.get("V2_NO_LCF_TULINK"):
+        plan = _parse_lcf_tulink(brut)
+        if plan is not None:
+            return plan
     if not regions or not rules:
         print(f"ERROR: '{path}' n'a produit aucune "
               f"{'région mémoire' if not regions else 'règle de section'} — "
@@ -379,7 +562,12 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
         _print_errors(errors)
         return False
 
-    regions, rules, lcf_globals = parse_lcf(lcf_path)
+    _lu = parse_lcf(lcf_path)
+    plan_tulink = _lu if isinstance(_lu, PlanTulink) else None
+    if plan_tulink is not None:
+        regions, rules, lcf_globals = plan_tulink.regions, [], {}
+    else:
+        regions, rules, lcf_globals = _lu
 
     all_sections: list[ObjSection] = []
     for _, _, _, _, secs, _ in loaded_objs:
@@ -390,6 +578,8 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
         sections_by_type.setdefault(sec.name, []).append(sec)
 
     far_area_end_ram: Optional[int] = None
+    info_tulink = (_placer_tulink(plan_tulink, all_sections, sections_by_type, errors)
+                   if plan_tulink is not None else {})
 
     for rule in rules:
         region = regions.get(rule.region)
@@ -528,6 +718,18 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
         linker_symbols.setdefault("_" + _n, _v)
 
     full_symbols = {**linker_symbols, **global_symbols}
+    if plan_tulink is not None:
+        for _nom, _expr in plan_tulink.affectations:
+            try:
+                _v = _eval_lcf(_expr, info_tulink, full_symbols)
+            except ValueError as e:
+                errors.append(f"LCF {_nom} = {_expr} : {e}")
+                continue
+            if _nom in global_symbols and global_symbols[_nom] != _v:
+                errors.append(f"LCF {_nom} : déjà PUBLIC dans un objet (0x{global_symbols[_nom]:06X})")
+                continue
+            linker_symbols[_nom] = _v
+            full_symbols[_nom] = _v
 
     if errors:
         _print_errors(errors)
@@ -563,6 +765,8 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
             addend    = patch.get("addend", 0)
 
             instr_end_abs = sec.link_addr + instr_end
+            if sec.ram_addr is not None and plan_tulink is not None:
+                instr_end_abs = sec.ram_addr + instr_end
 
             target = full_symbols.get(sym)
             if target is None:

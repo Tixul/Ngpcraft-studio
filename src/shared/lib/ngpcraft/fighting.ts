@@ -16,6 +16,8 @@ export const HUD_NAME_WIDTH = 6;
 // V3 fighting.FLOOR, and the pixels a background needs below it.
 export const FLOOR_DEFAULT = 132;
 export const FLOOR_MARGIN = 28;
+/** Smallest background of a fight, in pixels, both ways (fighting.py). */
+export const STAGE_MIN = 160;
 
 export interface HudPlace {
   x: number;

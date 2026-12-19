@@ -779,7 +779,12 @@ def actors_source(actors, sheets, height_px, where="scene actors", view_h=152, m
         if len(topdown) > 3:            # vendored state: (None, None, option, source(width, height, ...))
             lines += topdown[3](width_px >> 3, height_px >> 3, interactions, triggers, hits, view_h=view_h)
         else:
-            lines += topdown_source(n, topdown[0], topdown[1], interactions, triggers, hits)
+            state = topdown_source(n, topdown[0], topdown[1], interactions, triggers, hits)
+            cx = getattr(topdown, "collision_ex", None)
+            if cx is not None:          # translated Collision Ex: topdown.c.patch (collision_ex.py)
+                from .collision_ex import patch_topdown
+                state = patch_topdown(state, cx, width_px >> 3, height_px >> 3)
+            lines += state
     return "\n".join(lines) + "\n"
 
 

@@ -64,7 +64,12 @@ import {
 import { chooseNativeSong, openInSoundCreator } from "lib/ngpcraft/nativeMusic";
 import { convertUge } from "lib/ngpcraft/convertUge";
 import { convertSfx } from "lib/ngpcraft/convertSfx";
-import { listFighters } from "lib/ngpcraft/fighters";
+import {
+  readFighterTemplate,
+  readFightersFolder,
+  writeFightersChanges,
+} from "lib/ngpcraft/fighters";
+import type { NgpcFightersChanges } from "shared/lib/ngpcraft/fighterData";
 import type { NgpcProjectExtension } from "shared/lib/ngpcraft/projectExtension";
 
 import switchLanguageDialog from "lib/electron/dialog/switchLanguageDialog";
@@ -104,6 +109,7 @@ import {
   EMULATOR_MUTED_SETTING_KEY,
   LOCALE_SETTING_KEY,
   musicTemplatesRoot,
+  projectTemplatesRoot,
   THEME_SETTING_KEY,
 } from "consts";
 import { getBackgroundInfo } from "lib/helpers/validation";
@@ -1368,8 +1374,14 @@ ipcMain.handle("ngpcraft:sprite-palette-plan", (_, spriteId: string) =>
 );
 
 // NgpCraft: fighter files of the project, for FIGHTING scenes.
-ipcMain.handle("ngpcraft:list-fighters", () =>
-  listFighters(Path.dirname(projectPath)),
+ipcMain.handle("ngpcraft:fighter-template", () =>
+  readFighterTemplate(projectTemplatesRoot),
+);
+ipcMain.handle(
+  "ngpcraft:write-fighters",
+  async (_, changes: NgpcFightersChanges): Promise<void> => {
+    await writeFightersChanges(Path.dirname(projectPath), changes);
+  },
 );
 
 // NgpCraft: Preferences > NgpCraft (tool paths and their check).
@@ -1583,6 +1595,7 @@ ipcMain.handle("project:load", async (): Promise<LoadProjectResult> => {
   return {
     ...result,
     ngpcraftExtension: await readNgpcExtension(Path.dirname(projectPath)),
+    ngpcraftFighters: await readFightersFolder(Path.dirname(projectPath)),
   };
 });
 
@@ -1740,6 +1753,7 @@ ipcMain.handle(
           progress,
           warnings,
           ngpcraftExtension: sounds.extension,
+          ngpcraftFighters: options.ngpcraftFighters,
           debug:
             debuggerEnabled &&
             buildType === "web" &&

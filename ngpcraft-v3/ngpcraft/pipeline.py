@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import plugins, translated
 from .compiler import CompileError
+from .continuous_scene import prepared
 from .parity import IMPLEMENTED_EVENTS, NGPC_EVENTS
 from .gbvm.emit import generate_project
 from .project import _atomic_write, load_project
@@ -31,17 +32,23 @@ def _with_plugins(project):
         project.translated = translated.recognize(project.root, engine)
         translated.check(project)
     project.plugin_events, project.plugin_bridge = plugins.load(project.root)
+    if project.plugin_bridge is not None:
+        for entry in getattr(project, "translated", {}).values():
+            for command, reason in entry["manifest"].get("refused_events", {}).items():
+                project.plugin_bridge.refused[command] = f"translated {entry['manifest']['name']}: {reason}"
     return project
 
 
 def plan_project(root, project=None):
     if project is None:
-        project = _with_plugins(load_project(root))
-        try:
-            return plan_project(root, project)
-        finally:
-            if project.plugin_bridge is not None:
-                project.plugin_bridge.close()
+        # Continuous Scene: the connected scenes joined into one (continuous_scene.py).
+        with prepared(root) as (source, _joined):
+            project = _with_plugins(load_project(source))
+            try:
+                return plan_project(source, project)
+            finally:
+                if project.plugin_bridge is not None:
+                    project.plugin_bridge.close()
     inits = build_inits(project)
     updates = build_updates(project)
     interactions = build_interactions(project)
@@ -90,13 +97,15 @@ def export_project(root, destination, target="rom", debug=False):
     dest = Path(destination)
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise CompileError("export destination must be new or empty (prevents stale code and overwrites)")
-    project = _with_plugins(load_project(root))
-    project.debug = bool(debug)
-    try:
-        return _export(project, root, dest)
-    finally:
-        if project.plugin_bridge is not None:
-            project.plugin_bridge.close()
+    with prepared(root) as (source, joined):
+        project = _with_plugins(load_project(source))
+        project.debug = bool(debug)
+        project.continuous_scene = joined
+        try:
+            return _export(project, source, dest)
+        finally:
+            if project.plugin_bridge is not None:
+                project.plugin_bridge.close()
 
 
 def _export(project, root, dest):
@@ -118,6 +127,12 @@ def _export(project, root, dest):
     wide = any(is_wide_size(s["width"] * 8, s["height"] * 8) for s in project.scenes if s["id"] in compiled)
     with wide_world(wide):
         files = generate_project(project, inits, variables)
+    joined = getattr(project, "continuous_scene", None)
+    if joined:          # exported from a derived copy: name the project the user gave
+        manifest = json.loads(files["export.json"])
+        manifest["project"]["root"] = joined["source"]
+        manifest["continuous_scene"] = joined["joined"]
+        files["export.json"] = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     if project.debug:
         from .debug_build import apply
         apply(files)

@@ -6,6 +6,7 @@ import settingsActions from "store/features/settings/settingsActions";
 import { denormalizeProject } from "store/features/project/projectActions";
 import actions from "./buildGameActions";
 import API from "renderer/lib/api";
+import { fightersChanges } from "store/features/fighters/fightersSaveActions";
 import navigationActions from "store/features/navigation/navigationActions";
 import { actions as webTemplatesActions } from "store/features/webTemplates/webTemplatesState";
 
@@ -77,6 +78,10 @@ const buildGameMiddleware: Middleware<Dispatch, RootState> =
             exportBuild,
             debugEnabled,
             ngpcraftExtension: state.ngpcraft.extension,
+            ngpcraftFighters: fightersChanges(
+              state.fightersDoc.present.fighters,
+              state.fightersView.saved,
+            ),
             ngpcMusicPreviewId,
           },
         );

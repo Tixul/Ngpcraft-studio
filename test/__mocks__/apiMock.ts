@@ -9,6 +9,7 @@ const APIMock = {
   ngpcraft: {
     getCatalogue: () => Promise.resolve(undefined),
     writeExtension: () => Promise.resolve(undefined),
+    writeFighters: () => Promise.resolve(undefined),
     chooseNativeSong: () => Promise.resolve({ cancelled: true }),
     openSoundCreator: () => Promise.resolve(undefined),
     checkTools: () => Promise.resolve({ ok: true, lines: [] }),

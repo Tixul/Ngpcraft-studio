@@ -87,8 +87,12 @@ unsigned short probe(void){
         with patch.object(module,'read_png',side_effect=AssertionError('unreachable PNG')):
             self.assertEqual(build_projectile_assets(project,[]),((),compile_projectiles([],[],{})))
         oversized=replace(sheet(),tiles=tuple(tuple((k>>i)&1 for i in range(10))+(0,)*53+(2,) for k in range(513)))
-        with self.assertRaisesRegex(CompileError,'513 tiles'):
-            build_projectile_assets(project,[],[('actor',oversized)])
+        # The tile count is checked where the sprites are drawn (scene_sprites.sprites_source: all resident, or
+        # its reservoir), not here: the sheet goes through, then the renderer refuses 513 tiles.
+        self.assertEqual(build_projectile_assets(project,[],[('actor',oversized)])[0],(('actor',oversized),))
+        from ngpcraft.scene_sprites import sprites_source
+        with self.assertRaisesRegex(CompileError,'513 sprite tiles'):
+            sprites_source([oversized],0,((0,0,0),)*8)
 
     def test_sparse_type_ids_reach_generated_c_without_renumbering(self):
         registry=ProjectileRegistry({'s':raw()})

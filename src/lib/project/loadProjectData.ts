@@ -44,6 +44,7 @@ import {
 import { EngineSchema, loadEngineSchema } from "./loadEngineSchema";
 
 import type { NgpcProjectExtension } from "shared/lib/ngpcraft/projectExtension";
+import type { NgpcFightersFolder } from "shared/lib/ngpcraft/fighterData";
 export interface LoadProjectResult {
   resources: CompressedProjectResources;
   scriptEventDefs: Record<string, ScriptEventDef>;
@@ -52,6 +53,8 @@ export interface LoadProjectResult {
   isMigrated: boolean;
   // NgpCraft: ngpcraft.json, filled by the main process (project:load).
   ngpcraftExtension?: NgpcProjectExtension | null;
+  // NgpCraft: fighters/*.json, for the editor of fighters.
+  ngpcraftFighters?: NgpcFightersFolder;
 }
 
 const toUnixFilename = (filename: string) => {

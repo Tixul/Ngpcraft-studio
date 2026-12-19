@@ -1,0 +1,82 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "menu_scene",
+ "name": "Menu Scene Type",
+ "upstream": {
+  "repository": "https://github.com/kinostl/GBS-Plugin---Menu-With-States",
+  "commit": "1.0.0",
+  "path": "plugins.gbstudio.dev kinostl/Menu_Scene_Type/plugin.zip, version 1.0.0 (folder 'Menu Scene Type' of the repository, identical)",
+  "license": "MIT",
+  "copyright": "Zone Booth (kinostl)",
+  "engine_of_origin": "GB Studio 4.3.x (engine 4.3.0-e1), the V3 core's own"
+ },
+ "engine_files": {
+  "engine/engine.json": "e2ff24f42089d52ad22a72c8d9a6e09696aad9dea1821e5f10e11f86f4986221",
+  "engine/include/data/menu_screen_t.h": "8e7691319794499e5236ec8f9c256372bba82736e097c11e86d0999421b53590",
+  "engine/include/states/menu_screen.h": "ac13ff8d3b8fe2ab763a608b470c69ca6543e49ef1468fb776f6c0b954ef5306",
+  "engine/src/lib/menu_states/actors_as_option.c": "b82f1f0898572a9b598348814f679318718f96c8f5690be6f2268012ee7b2804",
+  "engine/src/lib/menu_states/dynamic_menu_system.c": "f1c9b849b5c39a907e791dc42c0315f4e889c2140c5f8cc82c7800abf61cb994",
+  "engine/src/lib/menu_states/menu_state_system.c": "1488e88f4ac38297a5ac1852f7d87a793fc9fe2f48d97595163e02bc1f489ce2",
+  "engine/src/lib/menu_states/text_area.c": "bdeceb4ebc12b33a6692325a2ca9c32a4c226359661792b49cdab91c2822f3c9",
+  "engine/src/states/menu_screen.c": "effdc7327548578f172f3fec9efcfe231b6080bcfbd3aeb4d3dfe1de28d06020"
+ },
+ "fields": [
+  {
+   "key": "menu_state_lock_textbox",
+   "sceneType": "MENU_SCREEN",
+   "label": "Enable Feature: Locked Text Box",
+   "description": "Makes it so that a menu doesn't grow or shrink when its on screen. Good for keeping a consistent look to a menu state that uses the overlay. Number excludes border",
+   "group": "Menu Screen",
+   "type": "checkbox",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "isHeading": true
+  },
+  {
+   "key": "menu_state_lock_textbox_height",
+   "label": "Text Box Height (Set to 0 for auto)",
+   "sceneType": "MENU_SCREEN",
+   "group": "Menu Screen",
+   "type": "slider",
+   "cType": "UBYTE",
+   "defaultValue": 0,
+   "min": 0,
+   "max": 18,
+   "indent": 1,
+   "conditions": [
+    {
+     "key": "menu_state_lock_textbox",
+     "truthy": true
+    }
+   ]
+  }
+ ],
+ "memory_fields": false,
+ "script_variables": [],
+ "requires": [],
+ "replaces": {},
+ "scene_types": [
+  "MENU_SCREEN"
+ ],
+ "natives": [
+  "setMenuState",
+  "prepareMenuState",
+  "invokeMenuState",
+  "prepareActorMenuState",
+  "runActorMenuScript",
+  "runActorScript",
+  "prepareDynamicMenuStateOptions",
+  "prepareDynamicMenuState",
+  "finishDynamicMenuState",
+  "cancelDynamicMenuState",
+  "clearTextArea",
+  "drawTextArea",
+  "fixTextArea"
+ ],
+ "change": "ngpcraft/menu_scene.py: the MENU_SCREEN scene type (player hidden, no state update), the menu state table written by the plugin's events (writeAsset) rebuilt with V3 script addresses, and the 13 natives.",
+ "refused_natives": [],
+ "refused_events": {
+  "MENU_PREPARE_TEXT_AREAS": "text areas draw text into background tiles that the plugin's event gives to the scene's text cells when it compiles (it rewrites background.tilemap): not delivered yet on the NGPC (Help > NGPC differences from GB Studio, 28)",
+  "MENU_DEFINE_TEXT_AREA": "text areas draw text into background tiles that the plugin's event gives to the scene's text cells when it compiles (it rewrites background.tilemap): not delivered yet on the NGPC (Help > NGPC differences from GB Studio, 28)"
+ }
+}

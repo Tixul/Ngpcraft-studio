@@ -185,6 +185,8 @@ export const MAX_ZOOM_LEVEL = 1600;
 // Music Editor
 export const TRACKER_UNDO = "TRACKER_UNDO";
 export const TRACKER_REDO = "TRACKER_REDO";
+export const FIGHTERS_UNDO = "FIGHTERS_UNDO";
+export const FIGHTERS_REDO = "FIGHTERS_REDO";
 
 export const OVERLAY_SPEED_INSTANT = -3;
 export const OVERLAY_SPEED_DEFAULT = -1;

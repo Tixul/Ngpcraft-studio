@@ -17,12 +17,15 @@ def has_events(events):
 
 
 def build_interactions(project):
+    from .menu_scene import scene_types
     b = _Builder(project, load_model())
     scripts = []
     for scene in project.scenes:
         # Scene types whose state code runs actor_t.script on an interaction
         # (topdown.c, platform.c, adventure.c in front of the player; pointnclick.c on a click).
-        if scene["type"] not in ("TOPDOWN", "PLATFORM", "POINTNCLICK", "ADVENTURE") or scene["type"] in project.settings["disabledSceneTypeIds"]:
+        # menu_scene.py: a translated plugin's scene type runs actor_t.script from its natives.
+        if scene["type"] not in ("TOPDOWN", "PLATFORM", "POINTNCLICK", "ADVENTURE", *scene_types(project)) or \
+                scene["type"] in project.settings["disabledSceneTypeIds"]:
             continue
         for index, raw in enumerate(scene["actors"]):
             actor, path, note = b.actor(raw)

@@ -136,6 +136,8 @@ class _Builder:
                                    "allowChildrenBeforeInitFade": e["allowChildrenBeforeInitFade"]}
                          for command, e in project.plugin_events.items()}}
         self.scene_types = [*model["sceneTypes"], "FIGHTING"]   # ours: ngpcraft/fighting.py
+        for entry in getattr(project, "translated", {}).values():   # a translated plugin's (menu_scene.py)
+            self.scene_types += entry["manifest"].get("scene_types", [])
         self.errors = []
         self.path_of = {data["id"]: rel for rel, data in project.files.items() if isinstance(data.get("id"), str)}
         self.prefabs = {p["id"]: p for _, p in project.by_type["actorPrefab"]}

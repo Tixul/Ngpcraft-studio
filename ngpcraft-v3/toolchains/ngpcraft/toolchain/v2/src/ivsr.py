@@ -105,8 +105,14 @@ def _boucles(corps):
     for i, it in enumerate(corps):
         if isinstance(it, Label):
             positions.setdefault(it.target, []).append(i)
-    sauts = [(k, positions.get(b.target, ())) for k, b in enumerate(corps)
-             if isinstance(b, Branch)]
+    import bisect as _bisect
+    _bornes: dict = {}
+    for k, b in enumerate(corps):
+        if isinstance(b, Branch):
+            for p in positions.get(b.target, ()):
+                lo, hi = _bornes.get(p, (k, k))
+                _bornes[p] = (min(lo, k), max(hi, k))
+    _pos_lab = sorted(_bornes)
     out = []
     for e, it in enumerate(corps):
         if not isinstance(it, Branch):
@@ -114,8 +120,9 @@ def _boucles(corps):
         h = lab_pos.get(it.target)
         if h is None or h >= e:
             continue
-        lateral = any(not h <= k <= e and any(h <= p <= e for p in ps)
-                      for k, ps in sauts)
+        lateral = any(_bornes[p][0] < h or _bornes[p][1] > e
+                      for p in _pos_lab[_bisect.bisect_left(_pos_lab, h):
+                                        _bisect.bisect_right(_pos_lab, e)])
         if not lateral:
             out.append((h, e))
     return out

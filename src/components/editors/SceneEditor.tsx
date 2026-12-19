@@ -576,7 +576,14 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
 
   // NgpCraft: "NGPC native" colours of the background (16 palettes).
   const ngpcNativeAvailable = useNgpcNativeColorAvailable();
-  const ngpcNative = isNgpcNativeBackground(ngpcExtension, scene?.backgroundId);
+  // A fight draws its stage in the PNG's colours whatever this setting (V3
+  // scene_assets.background_source): no choice to offer there.
+  const ngpcFight = scene?.type === NGPC_FIGHTING_TYPE;
+  const ngpcNativeOwn = isNgpcNativeBackground(
+    ngpcExtension,
+    scene?.backgroundId,
+  );
+  const ngpcNative = ngpcNativeOwn || ngpcFight;
   const onChangeNgpcNative = useCallback(() => {
     scene?.backgroundId &&
       dispatch(
@@ -1174,75 +1181,78 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                   </SidebarColumn>
                 )}
 
-                <SidebarColumn>
-                  <FormColumns>
-                    <FormColumn>
-                      <FormField
-                        name="monoBGPPalette"
-                        label={l10n("FIELD_MONOCHROME_PALETTES")}
-                      >
-                        <PaletteButtons>
-                          <DMGPaletteSelectButton
-                            name="monoBGPPalette"
-                            label="BGP"
-                            value={scene.monoBGP || defaultMonoBGP}
-                            onChange={onChangeMonoBGP}
-                            showName
-                            isOptional
-                          />
-                          <DMGPaletteSelectButton
-                            name="monoOBP1Palette"
-                            label="OBP0"
-                            isSpritePalette
-                            value={scene.monoOBP0 || defaultMonoOBP0}
-                            onChange={onChangeMonoOBP0}
-                            showName
-                            isOptional
-                          />
-                          <DMGPaletteSelectButton
-                            name="monoOBP1Palette"
-                            label="OBP1"
-                            isSpritePalette
-                            value={scene.monoOBP1 || defaultMonoOBP1}
-                            onChange={onChangeMonoOBP1}
-                            showName
-                            isOptional
-                          />
-                        </PaletteButtons>
-                      </FormField>
-                    </FormColumn>
-                    {sgbEnabled && !colorsEnabled && (
+                {/* NgpCraft: a fight draws in its pictures' colours: GB palettes do nothing there. */}
+                {!ngpcFight && (
+                  <SidebarColumn>
+                    <FormColumns>
                       <FormColumn>
                         <FormField
-                          name="playerSpriteSheetId"
-                          label={l10n("FIELD_SCENE_SGB_PALETTES")}
+                          name="monoBGPPalette"
+                          label={l10n("FIELD_MONOCHROME_PALETTES")}
                         >
                           <PaletteButtons>
-                            {[4, 5, 6, 7].map((index) => (
-                              <PaletteSelectButton
-                                key={index}
-                                name={`scenePalette${index}`}
-                                value={
-                                  (scene.paletteIds &&
-                                    scene.paletteIds[index]) ||
-                                  ""
-                                }
-                                type={index === 6 ? "tile" : "sgb"}
-                                onChange={onEditPaletteId(index)}
-                                slotNumber={index + 1}
-                                optional
-                                optionalDefaultPaletteId={
-                                  defaultBackgroundPaletteIds[index] || ""
-                                }
-                                optionalLabel={l10n("FIELD_GLOBAL_DEFAULT")}
-                              />
-                            ))}
+                            <DMGPaletteSelectButton
+                              name="monoBGPPalette"
+                              label="BGP"
+                              value={scene.monoBGP || defaultMonoBGP}
+                              onChange={onChangeMonoBGP}
+                              showName
+                              isOptional
+                            />
+                            <DMGPaletteSelectButton
+                              name="monoOBP1Palette"
+                              label="OBP0"
+                              isSpritePalette
+                              value={scene.monoOBP0 || defaultMonoOBP0}
+                              onChange={onChangeMonoOBP0}
+                              showName
+                              isOptional
+                            />
+                            <DMGPaletteSelectButton
+                              name="monoOBP1Palette"
+                              label="OBP1"
+                              isSpritePalette
+                              value={scene.monoOBP1 || defaultMonoOBP1}
+                              onChange={onChangeMonoOBP1}
+                              showName
+                              isOptional
+                            />
                           </PaletteButtons>
                         </FormField>
                       </FormColumn>
-                    )}
-                  </FormColumns>
-                </SidebarColumn>
+                      {sgbEnabled && !colorsEnabled && (
+                        <FormColumn>
+                          <FormField
+                            name="playerSpriteSheetId"
+                            label={l10n("FIELD_SCENE_SGB_PALETTES")}
+                          >
+                            <PaletteButtons>
+                              {[4, 5, 6, 7].map((index) => (
+                                <PaletteSelectButton
+                                  key={index}
+                                  name={`scenePalette${index}`}
+                                  value={
+                                    (scene.paletteIds &&
+                                      scene.paletteIds[index]) ||
+                                    ""
+                                  }
+                                  type={index === 6 ? "tile" : "sgb"}
+                                  onChange={onEditPaletteId(index)}
+                                  slotNumber={index + 1}
+                                  optional
+                                  optionalDefaultPaletteId={
+                                    defaultBackgroundPaletteIds[index] || ""
+                                  }
+                                  optionalLabel={l10n("FIELD_GLOBAL_DEFAULT")}
+                                />
+                              ))}
+                            </PaletteButtons>
+                          </FormField>
+                        </FormColumn>
+                      )}
+                    </FormColumns>
+                  </SidebarColumn>
+                )}
 
                 {colorsEnabled && (
                   <SidebarColumn>
@@ -1267,63 +1277,72 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                         label={
                           <>
                             {l10n("FIELD_SCENE_BACKGROUND_PALETTES")}
-                            <InlineDropdownWrapper>
-                              <DropdownButton
-                                size="small"
-                                variant="transparent"
-                                showArrow={false}
-                                label={l10n(
-                                  ngpcNative
-                                    ? "FIELD_NGPC_NATIVE_COLORS"
-                                    : background?.autoColor
-                                      ? "FIELD_AUTOMATIC"
-                                      : "FIELD_MANUAL",
-                                )}
-                              >
-                                <MenuItem
-                                  onClick={() => onChangeAutoColor(true)}
-                                  icon={
-                                    !ngpcNative && background?.autoColor ? (
-                                      <CheckIcon />
-                                    ) : (
-                                      <BlankIcon />
-                                    )
-                                  }
+                            {ngpcFight && (
+                              <> : {l10n("FIELD_NGPC_NATIVE_COLORS")}</>
+                            )}
+                            {!ngpcFight && (
+                              <InlineDropdownWrapper>
+                                <DropdownButton
+                                  size="small"
+                                  variant="transparent"
+                                  showArrow={false}
+                                  label={l10n(
+                                    ngpcNative
+                                      ? "FIELD_NGPC_NATIVE_COLORS"
+                                      : background?.autoColor
+                                        ? "FIELD_AUTOMATIC"
+                                        : "FIELD_MANUAL",
+                                  )}
                                 >
-                                  {l10n("FIELD_AUTOMATIC")}
-                                </MenuItem>
-                                <MenuItem
-                                  onClick={() => onExtractPalettes()}
-                                  icon={<BlankIcon />}
-                                >
-                                  {l10n("FIELD_EXTRACT_PALETTES")}
-                                </MenuItem>
-                                <MenuDivider />
-                                <MenuItem
-                                  onClick={() => onChangeAutoColor(false)}
-                                  icon={
-                                    !ngpcNative && !background?.autoColor ? (
-                                      <CheckIcon />
-                                    ) : (
-                                      <BlankIcon />
-                                    )
-                                  }
-                                >
-                                  {l10n("FIELD_MANUAL")}
-                                </MenuItem>
-                                {ngpcNativeAvailable && <MenuDivider />}
-                                {ngpcNativeAvailable && (
                                   <MenuItem
-                                    onClick={onChangeNgpcNative}
+                                    onClick={() => onChangeAutoColor(true)}
                                     icon={
-                                      ngpcNative ? <CheckIcon /> : <BlankIcon />
+                                      !ngpcNative && background?.autoColor ? (
+                                        <CheckIcon />
+                                      ) : (
+                                        <BlankIcon />
+                                      )
                                     }
                                   >
-                                    {l10n("FIELD_NGPC_NATIVE_COLORS")}
+                                    {l10n("FIELD_AUTOMATIC")}
                                   </MenuItem>
-                                )}
-                              </DropdownButton>
-                            </InlineDropdownWrapper>
+                                  <MenuItem
+                                    onClick={() => onExtractPalettes()}
+                                    icon={<BlankIcon />}
+                                  >
+                                    {l10n("FIELD_EXTRACT_PALETTES")}
+                                  </MenuItem>
+                                  <MenuDivider />
+                                  <MenuItem
+                                    onClick={() => onChangeAutoColor(false)}
+                                    icon={
+                                      !ngpcNative && !background?.autoColor ? (
+                                        <CheckIcon />
+                                      ) : (
+                                        <BlankIcon />
+                                      )
+                                    }
+                                  >
+                                    {l10n("FIELD_MANUAL")}
+                                  </MenuItem>
+                                  {ngpcNativeAvailable && <MenuDivider />}
+                                  {ngpcNativeAvailable && (
+                                    <MenuItem
+                                      onClick={onChangeNgpcNative}
+                                      icon={
+                                        ngpcNative ? (
+                                          <CheckIcon />
+                                        ) : (
+                                          <BlankIcon />
+                                        )
+                                      }
+                                    >
+                                      {l10n("FIELD_NGPC_NATIVE_COLORS")}
+                                    </MenuItem>
+                                  )}
+                                </DropdownButton>
+                              </InlineDropdownWrapper>
+                            )}
                           </>
                         }
                       >
@@ -1333,9 +1352,11 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                               backgroundId={scene.backgroundId}
                               backgroundVersion={background?._v}
                             />
-                            <NgpcColorVariants
-                              backgroundId={scene.backgroundId}
-                            />
+                            {ngpcNativeOwn && (
+                              <NgpcColorVariants
+                                backgroundId={scene.backgroundId}
+                              />
+                            )}
                           </>
                         ) : !background?.autoColor ? (
                           <PaletteButtons>
@@ -1399,42 +1420,44 @@ export const SceneEditor = ({ id }: SceneEditorProps) => {
                       !ngpcNative &&
                       !background.autoColor &&
                       ngpcNativeAvailable && (
+                        <FormRow>
+                          <NgpcColorLossWarning
+                            src={assetURL("backgrounds", background)}
+                            onUseNative={onChangeNgpcNative}
+                          />
+                        </FormRow>
+                      )}
+
+                    {!ngpcFight && (
                       <FormRow>
-                        <NgpcColorLossWarning
-                          src={assetURL("backgrounds", background)}
-                          onUseNative={onChangeNgpcNative}
-                        />
+                        <FormField
+                          name="playerSpriteSheetId"
+                          label={l10n("FIELD_SCENE_SPRITE_PALETTES")}
+                        >
+                          <PaletteButtons>
+                            {[0, 1, 2, 3, 4, 5, 6, 7].map((index) => (
+                              <PaletteSelectButton
+                                key={index}
+                                name={`scenePalette${index}`}
+                                type="sprite"
+                                value={
+                                  (scene.spritePaletteIds &&
+                                    scene.spritePaletteIds[index]) ||
+                                  ""
+                                }
+                                slotNumber={index + 1}
+                                onChange={onEditSpritePaletteId(index)}
+                                optional
+                                optionalDefaultPaletteId={
+                                  defaultSpritePaletteIds[index] || ""
+                                }
+                                optionalLabel={l10n("FIELD_GLOBAL_DEFAULT")}
+                              />
+                            ))}
+                          </PaletteButtons>
+                        </FormField>
                       </FormRow>
                     )}
-
-                    <FormRow>
-                      <FormField
-                        name="playerSpriteSheetId"
-                        label={l10n("FIELD_SCENE_SPRITE_PALETTES")}
-                      >
-                        <PaletteButtons>
-                          {[0, 1, 2, 3, 4, 5, 6, 7].map((index) => (
-                            <PaletteSelectButton
-                              key={index}
-                              name={`scenePalette${index}`}
-                              type="sprite"
-                              value={
-                                (scene.spritePaletteIds &&
-                                  scene.spritePaletteIds[index]) ||
-                                ""
-                              }
-                              slotNumber={index + 1}
-                              onChange={onEditSpritePaletteId(index)}
-                              optional
-                              optionalDefaultPaletteId={
-                                defaultSpritePaletteIds[index] || ""
-                              }
-                              optionalLabel={l10n("FIELD_GLOBAL_DEFAULT")}
-                            />
-                          ))}
-                        </PaletteButtons>
-                      </FormField>
-                    </FormRow>
 
                     {/* <FormDivider /> */}
                   </SidebarColumn>

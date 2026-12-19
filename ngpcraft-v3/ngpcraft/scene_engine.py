@@ -54,11 +54,13 @@ AFTER_SCRIPTS = [
 
 def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, interactions=None, triggers=None, hits=None,
                  shadow=False, text=False, track_front=False, stop_update=False, start_update=False, actor_states=None, read_positions=False, camera_shake=False, read_directions=False, push=False, split_moves=True, sprite_states=None, projectile_groups=None, projectile_scripts=None, projectile_modal=False, projectile_custom=False, resume=False, camera_control=False, set_bounds=False, camera_properties=False, scroll_bounds=False,
-                 parallax_export=False, patch=False, speedups=False):
+                 parallax_export=False, patch=False, speedups=False, camera_ex=None, menu_cells=False,
+                 menu_overlay=False):
     """scene: scene_build.EngineScene -> {path: C source}, report.
     patch: recycled palettes go through the GBVM runtime's ngc_palette_patch
     (fade shadow and fades; emit.palette_patch_source).
-    moves: None, or the movement features the scripts use (scene_actors.MOVE_FEATURES)."""
+    moves: None, or the movement features the scripts use (scene_actors.MOVE_FEATURES).
+    camera_ex: None, or the translated Camera Ex's needs (camera_ex.support)."""
     bg = scene.background
     render_sheets = scene.sheets + scene.emote_sheets
     # Tiles 384..511 are the text's when the scene prints (M2_TEXT D1, emit_ui.check_tiles).
@@ -117,6 +119,22 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
                                                  sprite_switches=scene.sprite_switches, sprite_states=sprite_states,
                                                  emotes=scene.emotes, emote_origins=scene.emote_origins, set_bounds=set_bounds,
                                                  resume=resume)}
+    if menu_cells:
+        # Menu Scene Type (menu_scene.py): actors_as_option.c reads an actor's tile and flags.
+        import re
+        from .menu_scene import actor_cell_source
+        actors_c = files["src/scene_actors.c"]
+        own = re.search(r"\bshort act_bounds\[", actors_c) is None
+        files["src/scene_actors.c"] = actors_c + "\n".join(
+            actor_cell_source("ngc_ms_bounds" if own else "act_bounds", list(scene.bounds) if own else None)) + "\n"
+    if menu_overlay:
+        # Menu Scene Type (menu_scene.py): show_actors_on_overlay while a menu state runs.
+        from .menu_scene import overlay_commit
+        files["src/scene_sprites.c"] = overlay_commit(files["src/scene_sprites.c"], f"scene {scene.name}")
+    if camera_ex is not None:
+        from .camera_ex import patch_actors
+        files["src/scene_actors.c"] = patch_actors(files["src/scene_actors.c"], camera_ex, len(scene.actors),
+                                                   f"scene {scene.name}")
     if camera_control:
         import re
         from .world import pos_t
@@ -290,4 +308,9 @@ def engine_files(scene, moves=None, updates=None, cancel=False, topdown=None, in
         report["sprite_fast_draw"] = {k: v for k, v in fast.items() if k != "extra_publics"}
         if fast.get("extra_publics"):
             report["extra_publics"] = fast["extra_publics"]
+    if camera_ex is not None:
+        from .camera_ex import public_symbols
+        names = [s[1:] for s in public_symbols(camera_ex)]
+        if names:
+            report["extra_publics"] = list(report.get("extra_publics", ())) + names
     return files, report

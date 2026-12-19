@@ -215,6 +215,8 @@ DECODERS = {
                        "vm_beginthread(ctx, bank, (UBYTE *)(ngc_banks[bank] + b), (INT16)a, n);"),
     "VM_TERMINATE": (("IDX",), ("script_terminate", "vm_terminate"),
                      "a = ngc_read_word(ctx); vm_terminate(ctx, (INT16)a);"),
+    # Thread join (GBVM vm.c vm_join): Menu Scene Type's Run Actor Script waits that way.
+    "VM_JOIN": (("IDX",), ("vm_join",), "a = ngc_read_word(ctx); vm_join(ctx, (INT16)a);"),
     # EVENT_CLEAR_DATA (docs/M5_SAVE.md): a "slot cleared" journal record.
     "VM_SAVE_CLEAR": (("SLOT",), ("vm_save_clear",), "vm_save_clear(ctx, *ctx->PC++);"),
     # Custom scripts (EVENT_CALL_CUSTOM_EVENT): arguments, far call and return.
@@ -547,6 +549,12 @@ def scene_state(project, scene, callbacks=False, adventure_callbacks=False, figh
     if scene["type"] == "TOPDOWN":
         grid = engine_field(project, "topdown_grid")
         mask = validate_topdown(project, scene, grid, engine_field(project, "INPUT_TOPDOWN_INTERACT"))
+        from ..collision_ex import support as collision_ex_support_of
+        cx = collision_ex_support_of(project)
+        if cx is not None:
+            state = TopdownState((grid, mask, option_long_press(project)))
+            state.collision_ex = cx
+            return state
         return (grid, mask, option_long_press(project))
     if scene["type"] == "PLATFORM":
         validate_platform(project, scene)
@@ -1029,6 +1037,14 @@ static void vm_save_peek(SCRIPT_CTX * THIS, INT16 idxA, INT16 idxB, INT16 idxC, 
 # (docs/M5_SAVE.md): GBVM zeroes the slot's signature; the journal appends a
 # "slot cleared" record (Over Rev's RESET SAVE is a new record too), so the
 # slot reads as not saved. data_slot_address gives NULL past the slots.
+# GBVM vm.c vm_join (MIT, Copyright (c) 2020 Toxa): waits while the handle's
+# high byte is 0 (SCRIPT_TERMINATED not set yet).
+NGPC_FUNCTIONS["vm_join"] = """static void vm_join(SCRIPT_CTX * THIS, INT16 idx) {
+    UWORD * A;
+    if (idx < 0) A = THIS->stack_ptr + idx; else A = script_memory + idx;
+    if (!(*A >> 8)) THIS->PC -= (INSTRUCTION_SIZE + sizeof(idx)), THIS->waitable = TRUE;
+}
+"""
 NGPC_FUNCTIONS["vm_save_clear"] = """unsigned char ngc_journal_clear(unsigned char slot);
 static void vm_save_clear(SCRIPT_CTX * THIS, UBYTE slot) {
     (void)THIS;
@@ -1263,7 +1279,9 @@ MEMORY_POINTER = {"DIV_REG": ((0, "(UBYTE *)0x8009"),), "game_time": ((0, "(UBYT
                   "current_scene": ((0, "ngc_current_scene_ref()"), (1, "ngc_current_scene_ref() + 1")),
                   # NGPC system work (SDK SysWork.txt): Language 0 = Japanese, 1 = English;
                   # Battery_Voltage 0..0x3FF, a little-endian word (docs/M8_NGPC_SYSTEM.md).
-                  "ngc_language": ((0, "(UBYTE *)0x6F87"),), "ngc_battery": ((0, "(UBYTE *)0x6F80"),)}
+                  "ngc_language": ((0, "(UBYTE *)0x6F87"),), "ngc_battery": ((0, "(UBYTE *)0x6F80"),),
+                  # Fade Street's events, mixed mode: the DMG branch is_CGB skips (fade_street.py).
+                  "DMG_palette": tuple((i, f"&ngc_fs_dmg[{i}]") for i in range(3))}
 # Scene symbol values for scripts: the reachable scenes are their table index;
 # any other scene (an ifCurrentSceneIs on a scene never entered) is 0xFFFF, never
 # the current one, and a scene change to it is no change (ngc_vm_exception).
@@ -1425,7 +1443,7 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
                 adventure_callbacks=(), adventure_attach=False, adventure_detach=False, fighting_callbacks=(), fighting_natives=(False, False), constant_pairs=0, timer_contexts=None, projectile_actors=None, save=None, thread_contexts=None,
                 projectile_slots=False,
                 palette_maps=None, text_sound=(False, False), color_variants=None, system_natives=(), speedups=False,
-                custom_projectiles=None):
+                custom_projectiles=None, camera_ex=None, collision_ex=None, fade_street=None, menu_scene=None):
     """save: None, or (saves, loads) when the scripts save or load data
     (docs/M5_SAVE.md): EXCEPTION_SAVE / EXCEPTION_LOAD on the flash journal.
     scene_palettes: the scene engine is linked: it has loaded the palettes before
@@ -1437,8 +1455,21 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
     ui: (support, api) C of emit_ui.ui_support when the scripts print text.
     speedups: project key engine_speedups (docs/ETUDE_CADENCE.md §6.4): VM_INVOKE of
     wait_frames runs ngc_invoke_wait_frames; off, the source is unchanged.
-    custom_projectiles: the translated CustomProjectile's VM part (projectile_custom.vm_support)."""
+    custom_projectiles: the translated CustomProjectile's VM part (projectile_custom.vm_support).
+    camera_ex: None, or the translated Camera Ex's needs (camera_ex.support).
+    collision_ex: None, or (the translated Collision Ex's needs, its natives called)
+    (collision_ex.support).
+    fade_street: None, or the translated Fade Street's needs (fade_street.support):
+    its palette buffers, fade functions and natives (palette_maps: every scene's).
+    menu_scene: None, or (the translated Menu Scene Type's needs, its table rows, actor
+    scripts per scene, several scenes) (menu_scene.support, table_source)."""
     functions = dict(runtime["functions"])
+    if fade_street is not None:
+        from .. import fade_street as fs
+        functions.update(fs.functions())
+    if camera_ex is not None and camera_ex["invoke"]:
+        from ..camera_ex import invoke_source
+        functions["camera_move_to_frames"] = invoke_source()
     from ..world import pos_t, wide
     if wide():
         # world.py: a script's position words are pixels; the camera keeps 1/32 px.
@@ -1584,9 +1615,12 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
             tail = tail.replace("    ui_init();", "    {\n        UBYTE kept;\n        kept = text_sound_bank;\n"
                                 "        ui_init();\n        text_sound_bank = kept;\n    }", 1)
             ui = (ui[0], head + "void ngc_ui_scene_load(" + tail)
-    if fade or text or scene_palettes or scenes:
-        c.append(FRAME_WAIT_SUPPORT)
-    if fade:
+    if fade or text or scene_palettes or scenes or fade_street is not None:
+        c.append(FRAME_WAIT_SUPPORT if fade_street is None else fs.frame_end(FRAME_WAIT_SUPPORT))
+    if fade and fade_street is not None:
+        # fade_manager.c as Fade Street patches it: the fade state never moves.
+        c.append(fs.fade_state(scenes))
+    elif fade:
         support = fade_support()
         if scenes:
             # The scene files fill it (scene_link.py externs): public.
@@ -1599,6 +1633,11 @@ def gbvm_source(runtime, macros, rpn, natives, memory, model, fade_style=0, scen
         # load_scene's palette buffers are needed by scene changes even when
         # no reachable script fades. No fade state, staging buffer or LUT.
         c.append("UWORD ngc_palette_shadow[193];")
+    if fade_street is not None:
+        if palette_maps is None:
+            raise CompileError("Fade Street without the scenes' palette maps (internal)")
+        c.append(fs.source(palette_maps, scenes=scenes, single_shadow=not (fade or scenes),
+                           natives=fade_street["natives"], dmg="DMG_palette" in memory))
     if text:
         if ui is None:
             raise CompileError("text instructions without the scene's UI data (internal)")
@@ -1629,6 +1668,9 @@ void ngc_actors_scroll(short cx, short cy);
 #define scroll_update() ngc_actors_scroll((short)(camera_x >> 5), (short)(camera_y >> 5))
 """)
     if memory:
+        if "DMG_palette" in memory and fade_street is None:
+            raise CompileError("engine memory DMG_palette (a Game Boy register buffer) is delivered with "
+                               "the translated Fade Street only")
         if not fade and "fade_frames_per_step" in memory:
             raise CompileError(f"engine memory {memory} used without the fade manager that owns it")
         if "camera_settings" in memory and not scenes:
@@ -1728,6 +1770,8 @@ void ngc_actors_scroll(short cx, short cy);
         elif fn in NGPC_FUNCTIONS:
             c.append(NGPC_FUNCTIONS[fn].replace("EXCEPTION_CHANGE_SCENE_VALUE",
                                                 f"{model['constants']['EXCEPTION_CHANGE_SCENE']}u"))
+        elif fn == "vm_load_palette" and fade_street is not None:
+            continue                    # fade_street.source above
         elif fn == "vm_load_palette":
             # docs/M4_PALETTES.md: palette_maps[k] lists the K2GE words of scene k.
             if palette_maps is None:
@@ -1781,11 +1825,36 @@ void ngc_actors_scroll(short cx, short cy);
                 c.append("    if (ptr == 7u) ngc_bg_variant(THIS);")
             for name in system_natives:
                 c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
+            if camera_ex is not None and camera_ex["natives"]:
+                # translated Camera Ex (camera_ex.vm_source): bodies in scene_actors.c.
+                from ..camera_ex import vm_source as camera_ex_vm
+                at = c.index("static void vm_call_native(SCRIPT_CTX *THIS, UBYTE bank, UWORD ptr)")
+                c[at:at] = camera_ex_vm(camera_ex)
+                for name in camera_ex["natives"]:
+                    c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
             if custom_projectiles and custom_projectiles["removal"]:
                 # CustomProjectile's native (projectile_custom.vm_source), defined further down.
                 at = c.index("static void vm_call_native(SCRIPT_CTX *THIS, UBYTE bank, UWORD ptr)")
                 c.insert(at, "static void set_removal_script(SCRIPT_CTX *THIS);")
                 c.append(f"    if (ptr == {CALL_NATIVES['set_removal_script']}u) set_removal_script(THIS);")
+            if collision_ex is not None and collision_ex[1]:
+                # translated Collision Ex (collision_ex.vm_tail): bodies further down.
+                from ..collision_ex import vm_prototypes
+                at = c.index("static void vm_call_native(SCRIPT_CTX *THIS, UBYTE bank, UWORD ptr)")
+                c[at:at] = vm_prototypes(collision_ex[1])
+                for name in collision_ex[1]:
+                    c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
+            if fade_street is not None:
+                # translated Fade Street (fade_street.source): bodies above.
+                for name in fade_street["natives"]:
+                    c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
+            if menu_scene is not None and menu_scene[0]["natives"]:
+                # translated Menu Scene Type (menu_scene.vm_tail): bodies further down.
+                from ..menu_scene import vm_prototypes as menu_prototypes
+                at = c.index("static void vm_call_native(SCRIPT_CTX *THIS, UBYTE bank, UWORD ptr)")
+                c[at:at] = menu_prototypes(menu_scene[0])
+                for name in menu_scene[0]["natives"]:
+                    c.append(f"    if (ptr == {CALL_NATIVES[name]}u) {name}(THIS);")
             c.append("}")
         elif fn == "vm_rpn":
             rpn_c = rpn_source(functions, rpn, constant_pairs)
@@ -1911,6 +1980,12 @@ void ngc_actors_scroll(short cx, short cy);
     if custom_projectiles:
         from ..projectile_custom import vm_source
         c += vm_source(custom_projectiles)
+    if collision_ex is not None:
+        from ..collision_ex import vm_tail
+        c += vm_tail(*collision_ex)
+    if menu_scene is not None and menu_scene[0]["natives"]:
+        from ..menu_scene import vm_tail as menu_tail
+        c += menu_tail(*menu_scene)
     if hit_contexts is not None:
         c += [f"void ngc_vm_hit({entry_params()}, unsigned short argument)", "{", "    SCRIPT_CTX *ctx;",
               f"    ctx = script_execute({entry_start()}, 0, 0u);",
@@ -1923,8 +1998,14 @@ void ngc_actors_scroll(short cx, short cy);
             raise CompileError("several scenes without any VM_RAISE (internal: no scene change compiled)")
         return c_scenes(c, fade_style, model["constants"]["EXCEPTION_CHANGE_SCENE"], inputs, fade, timers,
                         music_routines=routines, link=link, gb_clock=gb_clock,
-                        boot=["    ngc_cp_boot();  /* script_engine_init: CustomProjectile's fields */"]
-                        if custom_projectiles else (),
+                        boot=([*(["    ngc_cp_boot();  /* script_engine_init: CustomProjectile's fields */"]
+                                 if custom_projectiles else []),
+                               *(["    ngc_cx_boot();  /* script_engine_init: Collision Ex's fields */"]
+                                 if collision_ex is not None else []),
+                               *(["    ngc_fs_boot();  /* core.c fade_init, as Fade Street patches it */"]
+                                 if fade_street is not None and not fade else []),
+                               *(["    ngc_ms_boot();  /* Menu Scene Type's statics (.bss on the Game Boy) */"]
+                                 if menu_scene is not None and menu_scene[0]["natives"] else [])]),
                         save=save and (model["constants"]["EXCEPTION_SAVE"], model["constants"]["EXCEPTION_LOAD"],
                                        save[1])), handlers
     if save:
@@ -1955,6 +2036,12 @@ void ngc_actors_scroll(short cx, short cy);
         c += ["    fade_init();", f"    fade_style = {fade_style}u;  /* engine field fade_style */"]
     if custom_projectiles:
         c += ["    ngc_cp_boot();  /* script_engine_init: CustomProjectile's fields */"]
+    if collision_ex is not None:
+        c += ["    ngc_cx_boot();  /* script_engine_init: Collision Ex's fields */"]
+    if fade_street is not None and not fade:
+        c += ["    ngc_fs_boot();  /* core.c fade_init, as Fade Street patches it */"]
+    if menu_scene is not None and menu_scene[0]["natives"]:
+        c += ["    ngc_ms_boot();  /* Menu Scene Type's statics (.bss on the Game Boy) */"]
     if update_contexts is None:
         c += ["    (void)script_execute(bank, (UBYTE *)(banks[bank] + addr), 0, 0u);"]
     c += ["}"]
@@ -2063,11 +2150,12 @@ def scene_frames(project, tilesets, text, warnings):
     return out
 
 
-def with_called_scripts(texts, shared):
+def with_called_scripts(texts, shared, extra=()):
     """Append the additional scripts the texts reference, recursively: custom
     scripts (VM_CALL_FAR), input, timer, thread and music routine scripts (VM_CONTEXT_PREPARE,
     VM_TIMER_PREPARE, VM_BEGINTHREAD, VM_MUSIC_ROUTINE), their
-    recursion placeholders replaced (compileData.ts replaceScriptSymbols)."""
+    recursion placeholders replaced (compileData.ts replaceScriptSymbols).
+    extra: additional scripts named only by C data (menu_scene.py's table), placed as if called."""
     additional, mapping = shared["additionalScripts"], shared["recursiveSymbolMap"]
 
     def resolved(text):
@@ -2078,6 +2166,15 @@ def with_called_scripts(texts, shared):
     # Scripts already in the bank (an actor's interact script, called by
     # Invoke Actor Script, ECARTS 25) need no copy.
     seen.update(m for t in texts for m in re.findall(r"^_(\w+)::", t, re.M))
+    for symbol in extra:
+        if symbol in seen:
+            continue
+        if symbol not in additional:
+            raise CompileError(f"{symbol}: no compiled script of that name (named by a plugin's C data)")
+        seen.add(symbol)
+        text = resolved(additional[symbol]["compiledScript"])
+        out.append(text)
+        pending.append(text)
     while pending:
         for macro, symbol in re.findall(r"(VM_CALL_FAR|VM_CONTEXT_PREPARE|VM_TIMER_PREPARE|VM_BEGINTHREAD|VM_MUSIC_ROUTINE|VM_PUSH_CONST)\s+(?:\d+,\s*)?___bank_(\w+)",
                                         pending.pop(0)):
@@ -2099,6 +2196,82 @@ def with_called_scripts(texts, shared):
 def custom_vm(project, text, used, memory, variable_ids):
     from ..projectile_custom import vm_support
     return vm_support(project, text, used, memory, variable_ids or {})
+
+
+# Scene types whose state code reads tile collisions (collision_ex.state_prelude: ngc_cx_tile_at).
+COLLISION_EX_SCENES = ("TOPDOWN", "PLATFORM", "ADVENTURE", "SHMUP")
+
+
+ALL_PALETTE_SLOTS = frozenset(range(8))
+
+
+def menu_scene_states(project):
+    """The translated Menu Scene Type's menu_screen_states rows (menu_scene.states), written by
+    its events through the plugin bridge (writeAsset), [] without the plugin."""
+    from ..menu_scene import active, states
+    if not active(project) or project.plugin_bridge is None:
+        return []
+    return states(project.plugin_bridge.assets())
+
+
+def menu_scene_extra(states, texts):
+    """Scripts the menu table names, for texts that select or prepare a menu state."""
+    from ..menu_scene import symbols
+    if states and any(f"b_{n}" in t for t in texts for n in ("setMenuState", "prepareMenuState")):
+        return symbols(states)
+    return ()
+
+
+def menu_actor_scripts(scene, refs):
+    """actor_t.script per actor of the scene, player first: (bank, offset), (0xFFFF, 0) = none
+    (offset 0 of a bank is a script like any other).
+    refs: {actor id: ScriptRef} of its combined hit script, else its interact script."""
+    out = [(0xFFFF, 0)]
+    for actor in scene["actors"]:
+        ref = refs.get(actor["id"])
+        out.append((ref.bank, ref.address) if ref is not None else (0xFFFF, 0))
+    return out
+
+
+def menu_scene_types(project):
+    from ..menu_scene import scene_types
+    return scene_types(project)
+
+
+def menu_scene_support(project, text):
+    """The translated Menu Scene Type engine plugin (menu_scene.py): None = no plugin."""
+    from ..menu_scene import support
+    return support(project, text)
+
+
+def fade_street_support(project, text):
+    """The translated Fade Street engine plugin (fade_street.py): None = GB Studio's
+    palettes and fades."""
+    from ..fade_street import support
+    return support(project, text)
+
+
+def collision_ex_support(project, texts):
+    """The translated Collision Ex engine plugin (collision_ex.py): None = GB Studio's
+    states, else (its needs, the natives the scripts call)."""
+    from ..collision_ex import CALL, support
+    cfg = support(project)
+    if cfg is None:
+        return None
+    text = "\n".join(texts)
+    return cfg, [name for name in CALL if f"b_{name}" in text]
+
+
+class TopdownState(tuple):
+    """scene_state's (grid, mask, option) of a top-down scene, with the translated
+    Collision Ex's needs (collision_ex.patch_topdown)."""
+    collision_ex = None
+
+
+def camera_ex_support(project, text):
+    """The translated Camera Ex engine plugin (camera_ex.py): None = the stock camera."""
+    from ..camera_ex import support
+    return support(project, text)
 
 
 def custom_projectiles(project):
@@ -2254,8 +2427,10 @@ def projectile_scene(project, scene, registry, texts, hits, addresses, compiled_
         from ..scene_init import _Builder
         b = _Builder(project, load_gbstudio_model())
         keys = [("scene", scene, ("playerHit1Script", "playerHit2Script", "playerHit3Script"))]
-        keys += [(b.path_of[a["id"]], b.actor(a)[0], ("hit1Script", "hit2Script", "hit3Script"))
-                 for a in scene["actors"]]
+        from ..menu_scene import scene_types
+        if scene["type"] not in scene_types(project):    # a plugin scene type compiles the actors' (build_collisions)
+            keys += [(b.path_of[a["id"]], b.actor(a)[0], ("hit1Script", "hit2Script", "hit3Script"))
+                     for a in scene["actors"]]
         for where, entity, names in keys:
             if (entity is scene or entity["collisionGroup"]) and any(entity.get(k) for k in names):
                 raise CompileError(f"scene {scene['name']}: {where}: hit scripts in a {scene['type']} scene "
@@ -2478,6 +2653,11 @@ def generate_project(project, inits, variables_lookup):
               # scriptBuilder options.constantsLookup (getConstantSymbol); values: global_constants.
               "constantsLookup": project_constants(project),
               "palettes": {res["id"]: tuple(res["colors"]) for _, res in project.by_type.get("palette", ())},
+              # Plugin events see GB Studio's shapes (plugins._gbstudio_options): the Palette
+              # list, and each background's autoColor for the precompiled scene.
+              "paletteList": [{"id": res["id"], "name": res.get("name", ""), "colors": list(res["colors"])}
+                              for _, res in project.by_type.get("palette", ())],
+              "backgroundAuto": {res["id"]: bool(res.get("autoColor")) for _, res in project.by_type.get("background", ())},
               "paletteSettings": {"colorMode": project.settings["colorMode"],
                                   "defaultBackgroundPaletteIds": project.settings["defaultBackgroundPaletteIds"],
                                   "defaultSpritePaletteIds": project.settings["defaultSpritePaletteIds"]}}
@@ -2517,14 +2697,17 @@ def generate_project(project, inits, variables_lookup):
     active_interactions = [u for u in interactions if u.scene_id == start_id]
     active_triggers = [t for t in triggers if t.scene_id == start_id]
     active_hits = [h for h in hits if h.scene_id == start_id]
-    texts = with_called_scripts([text] + [compiled_updates[u.actor["id"]][1] for u in active_updates] +
-                                [compiled_interactions[u.actor["id"]][1] for u in active_interactions] +
-                                [compiled_triggers[t.trigger["id"]][1] for t in active_triggers] +
-                                [compiled_hits[h.entity["id"]][1] for h in active_hits], shared)
+    ms_states = menu_scene_states(project)
+    texts = [text] + [compiled_updates[u.actor["id"]][1] for u in active_updates] + \
+        [compiled_interactions[u.actor["id"]][1] for u in active_interactions] + \
+        [compiled_triggers[t.trigger["id"]][1] for t in active_triggers] + \
+        [compiled_hits[h.entity["id"]][1] for h in active_hits]
+    texts = with_called_scripts(texts, shared, extra=menu_scene_extra(ms_states, with_called_scripts(texts, shared)))
     sprite_symbols.update(select_music(shared, texts))
     sprite_symbols.update(global_projectile_symbols(shared))
     frame_tilesets("\n".join(texts), "export")
     shared["warnings"] += link_slot_warnings(texts, variables)
+    fade_street_support(project, "\n".join(texts))  # its refusals before the assembler's unknown symbols
     banks, bank_scripts, macros, rpn = assemble_banks(texts, variables, model, sprites=sprite_symbols,
                                                       constants=global_constants(shared),
                                                       scenes=scene_symbols(project, {resources[start_id]["symbol"]: 0}),
@@ -2541,6 +2724,16 @@ def generate_project(project, inits, variables_lookup):
     entry = next(s for s in bank_scripts if s.symbol == symbol)
     text = "\n".join(texts)  # dependencies of every reachable script
     addresses = script_refs(bank_scripts)
+    msx = menu_scene_support(project, text)
+    menu_vm = None
+    if msx is not None:
+        from ..menu_scene import macros as menu_macros, table_source as menu_table
+        macros = set(macros) | menu_macros(msx)
+        refs = {u.actor["id"]: addresses[compiled_interactions[u.actor["id"]][0]] for u in active_interactions}
+        refs.update({h.entity["id"]: addresses[compiled_hits[h.entity["id"]][0]]
+                     for h in active_hits if h.entity_type == "actor"})
+        menu_vm = (msx, menu_table(ms_states, variables, addresses) if ms_states else [],
+                   [menu_actor_scripts(resources[start_id], refs)], False)
     actor_updates = {u.actor_index + 1: addresses[compiled_updates[u.actor["id"]][0]] for u in active_updates}
     actor_interactions = {u.actor_index + 1: addresses[compiled_interactions[u.actor["id"]][0]] for u in active_interactions}
     trigger_data = [(t.trigger, addresses[compiled_triggers[t.trigger['id']][0]]) for t in active_triggers]
@@ -2555,6 +2748,8 @@ def generate_project(project, inits, variables_lookup):
     elif needs_player_collisions(project, resources[start_id]):
         # shmup.c reads player_iframes: the bookkeeping runs without any script.
         hit_data = {'groups': collision_groups(project, resources[start_id]), 'actors': {}, 'player': None}
+    if resources[start_id]["type"] in menu_scene_types(project):
+        hit_data = None     # menu_screen.c registers no player collision (its actors' scripts run from natives)
     projectiles = projectile_scene(project, resources[start_id], shared["projectiles"][start_id], texts,
                                    active_hits, addresses, compiled_hits, shared["globalProjectiles"])
     if projectiles and projectiles[2]:
@@ -2587,6 +2782,9 @@ def generate_project(project, inits, variables_lookup):
     topdown = scene_state(project, resources[start_id], bool(callbacks), bool(adv_callbacks), fight_callbacks)
     # scriptBuilder._invoke declares b_<fn> as a dependency of the script.
     natives = sorted(n for n in NATIVES if f"b_{n}" in text)
+    camx = camera_ex_support(project, text)
+    colx = collision_ex_support(project, [text])
+    fsx = fade_street_support(project, text)
     # _setConstMemInt8 and its siblings declare _<variable> as a dependency.
     memory = engine_memory(text, macros, model)
     runtime = json.loads(RUNTIME.read_text(encoding="utf-8"))
@@ -2615,13 +2813,16 @@ def generate_project(project, inits, variables_lookup):
     moves = move_features(text, model)
     cancel = "VM_ACTOR_MOVE_CANCEL" in macros
     palette_slots = changed_slots(texts, f"scene {resources[start_id]['name']}")
+    if fsx is not None:
+        palette_slots = ALL_PALETTE_SLOTS        # Fade Street: every slot's colours come from its buffers
     if blocker and palette_slots:
         raise CompileError(f"palette changes need the scene engine, which this start scene cannot use: {blocker}")
     variants_used = "b_ngc_bg_variant" in text      # native_variants.py, VM_CALL_NATIVE
     engine_c, engine_report = ({}, {"built": False, "reason": blocker}) if blocker else \
         engine_files(build_engine_scene(project, resources[start_id], sprite_switches=sprite_assets(texts, shared["sprites"]), emotes=emote_assets(texts, shared["emotes"]),
                                         replace_ops=replace_ops(texts), palette_slots=palette_slots, color_variants=variants_used,
-                                        sprite_palette_slots=changed_sprite_slots(texts, f"scene {resources[start_id]['name']}"),
+                                        sprite_palette_slots=ALL_PALETTE_SLOTS if fsx is not None else
+                                        changed_sprite_slots(texts, f"scene {resources[start_id]['name']}"),
                                         projectiles=projectiles[0] if projectiles else (),
                                         **scene_movers(texts, model)), moves, actor_updates, cancel, topdown,
                      actor_interactions, trigger_data, hit_data, text=prints, patch=True,
@@ -2639,7 +2840,9 @@ def generate_project(project, inits, variables_lookup):
                      push="VM_ACTOR_MOVE_TO" in macros, split_moves=bool(set(macros) & set(MOVE_INSTRUCTIONS)), camera_shake="camera_shake_frames" in natives,
                      camera_control=bool(set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}),
                      camera_properties=any(n in memory for n in CAMERA_PROPERTIES),
-                     scroll_bounds=any(n in memory for n in SCROLL_BOUNDS))
+                     scroll_bounds=any(n in memory for n in SCROLL_BOUNDS), camera_ex=camx,
+                     menu_cells=msx is not None and "prepareActorMenuState" in msx["natives"],
+                     menu_overlay=msx is not None and "prepareMenuState" in msx["natives"])
     if "src/fight_data.c" in engine_c:
         engine_c["src/fight_data.c"] = fight_data(project, [engine_c["src/fight_data.c"]])
     second = not blocker and "second_background" in engine_report
@@ -2696,7 +2899,18 @@ def generate_project(project, inits, variables_lookup):
                                                  [tuple(e) for e in (start_ui.palette_entries if prints else ())]],
                                    color_variants=[engine_report.get("color_variants")] if variants_used else None,
                                    system_natives=ngpc_system.natives_used(text),
-                                   custom_projectiles=custom_vm(project, text, bool(projectiles), memory, variable_ids))
+                                   custom_projectiles=custom_vm(project, text, bool(projectiles), memory, variable_ids),
+                                   camera_ex=camx, collision_ex=colx, fade_street=fsx, menu_scene=menu_vm)
+    if fsx is not None:
+        from ..fade_street import check_scene
+        check_scene(f"scene {resources[start_id]['name']}", variants_used, uses_palette_patch(engine_c))
+    if blocker and colx is not None:
+        raise CompileError(f"translated Collision Ex needs the scene engine, which this start scene cannot use: {blocker}")
+    if colx is not None and colx[0]["get"] and resources[start_id]["type"] not in COLLISION_EX_SCENES:
+        raise CompileError(f"Get Tile Collision (Collision Ex): scene {resources[start_id]['name']} "
+                           f"({resources[start_id]['type']}) has no tile collisions of a scene state on the NGPC")
+    if blocker and camx is not None:
+        raise CompileError(f"translated Camera Ex needs the scene engine, which this start scene cannot use: {blocker}")
     if blocker and timers:
         raise CompileError(f"timer scripts need the scene engine, which this start scene cannot use: {blocker}")
     if not blocker:
@@ -2818,6 +3032,18 @@ def generate_project(project, inits, variables_lookup):
         features.append("actor_updates")
         engine_report["update_contexts"] = contexts
         engine_report.update(ref_report("actor_updates", actor_updates))
+    if camx is not None:
+        features.append("plugin:camera_ex")
+    if colx is not None:
+        from ..collision_ex import public_symbols as collision_ex_publics
+        features.append("plugin:collision_ex")
+        engine_report["extra_publics"] = list(engine_report.get("extra_publics", ())) + collision_ex_publics(*colx)
+    if fsx is not None:
+        features.append("plugin:fade_street")
+    if msx is not None:
+        from ..menu_scene import public_symbols as menu_publics
+        features.append("plugin:menu_scene")
+        engine_report["extra_publics"] = list(engine_report.get("extra_publics", ())) + menu_publics(msx)
     features += translated_features(project, features)
     units = select_units(features, "rom")
     game = ['#include "game.h"', '#include "gbvm.h"', *([] if blocker else declarations()),
@@ -2863,6 +3089,9 @@ def generate_project(project, inits, variables_lookup):
         game = pause_state_game(game)
     if any(n in memory for n in CAMERA_PROPERTIES):
         game = camera_properties_game(game)
+    if "src/fight_data.c" in engine_c:
+        from ..fighting import fight_ram
+        gbvm_c, engine_c["src/fight_data.c"] = fight_ram(gbvm_c, engine_c["src/fight_data.c"])
     files = {"src/game.h": GAME_H, "src/game.c": "\n".join(game) + "\n", "src/gbvm.h": GBVM_H,
              "src/gbvm.c": share_timer0(gbvm_c) if "parallax" in features and {"text_shared", "text_cut"} & set(features)
              else gbvm_c, "GBVM_LICENSE.txt": runtime["license"], **engine_c}
@@ -2993,16 +3222,41 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
             group += [done[key(x)] for x in items if x.scene_id == sid]
         groups.append(group)
     # Custom scripts called by a scene come after its own scripts (once per bank).
-    texts = with_called_scripts([t for g in groups for _, t in g], shared)
+    ms_states = menu_scene_states(project)
+    texts = [t for g in groups for _, t in g]
+    texts = with_called_scripts(texts, shared, extra=menu_scene_extra(ms_states, with_called_scripts(texts, shared)))
+
+    def group_texts(k):
+        own = with_called_scripts([t for _, t in groups[k]], shared)
+        return with_called_scripts([t for _, t in groups[k]], shared, extra=menu_scene_extra(ms_states, own))
     select_music(shared, texts)
     frame_tilesets("\n".join(texts), "export")
     shared["warnings"] += link_slot_warnings(texts, variables)
+    fade_street_support(project, "\n".join(texts))  # its refusals before the assembler's unknown symbols
     banks, bank_scripts, macros, rpn = assemble_banks(texts, variables, model, scenes=symbols, sprites=bank_assets(shared),
                                                       constants=global_constants(shared), bank_bytes=SCRIPT_BANK_BYTES)
     set_banked(len(banks))
     addresses = script_refs(bank_scripts)
     text = "\n".join(texts)
+    msx = menu_scene_support(project, text)
+    menu_vm = None
+    if msx is not None:
+        from ..menu_scene import macros as menu_macros, table_source as menu_table
+        macros = set(macros) | menu_macros(msx)
+        menu_actors = []
+        for sid in table:
+            refs = {u.actor["id"]: addresses[inter[1][u.actor["id"]][0]] for u in inter[0] if u.scene_id == sid}
+            refs.update({h.entity["id"]: addresses[hit[1][h.entity["id"]][0]]
+                         for h in hit[0] if h.scene_id == sid and h.entity_type == "actor"})
+            menu_actors.append(menu_actor_scripts(resources[sid], refs))
+        menu_vm = (msx, menu_table(ms_states, variables, addresses) if ms_states else [], menu_actors, True)
     natives = sorted(n for n in NATIVES if f"b_{n}" in text)
+    camx = camera_ex_support(project, text)
+    colx = collision_ex_support(project, texts)
+    fsx = fade_street_support(project, text)
+    if colx is not None and colx[0]["get"] and not any(
+            resources[s.scene_id]["type"] in COLLISION_EX_SCENES for s in inits.scenes):
+        raise CompileError("Get Tile Collision (Collision Ex): no scene has the tile collisions of a scene state")
     memory = engine_memory(text, macros, model)
     rpn = rpn_cases(runtime, rpn)
     # Save / Load / If Data Saved (docs/M5_SAVE.md): the flash journal, the
@@ -3033,7 +3287,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
     # docs/M2_TEXT.md D1, per scene: only a scene whose own
     # scripts (and the scripts they call) use the UI keeps tiles 384..511.
     ui_use = re.compile(r"^\s*(?:" + "|".join(sorted(UI_DECODERS)) + r")\b", re.M)
-    scene_texts_ui = [bool(ui_use.search("\n".join(with_called_scripts([t for _, t in groups[k]], shared))))
+    scene_texts_ui = [bool(ui_use.search("\n".join(group_texts(k))))
                       for k in range(len(table))] if text else [False] * len(table)
     if text and not any(scene_texts_ui):
         scene_texts_ui = [True] * len(table)
@@ -3050,7 +3304,12 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         a_int = [u for u in inter[0] if u.scene_id == sid]
         a_trig = [t for t in trig[0] if t.scene_id == sid]
         a_hit = [h for h in hit[0] if h.scene_id == sid]
-        scene_texts = with_called_scripts([t for _, t in groups[k]], shared)
+        scene_texts = group_texts(k)
+        # A shake needs the slow decor stream (it draws past the map). A scene change ends every script and puts the
+        # offsets back to 0, so only this scene's scripts can shake it: a FIGHTING scene keeps the fast stream unless
+        # they do (Ninja Run's fall shook the camera: its fight streamed cell by cell, measured 18/12).
+        scene_shakes = "camera_shake_frames" in natives and (
+            scene["type"] != "FIGHTING" or "b_camera_shake_frames" in "\n".join(scene_texts))
         # The macros this scene's scripts use (placement irrelevant: banks as large as the export's).
         _, _, scene_macros, _ = assemble_banks(scene_texts, variables, model, scenes=symbols, sprites=bank_assets(shared),
                                                constants=global_constants(shared), bank_bytes=SCRIPT_BANK_BYTES)
@@ -3101,6 +3360,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         elif needs_player_collisions(project, scene):
             # shmup.c reads player_iframes: the bookkeeping runs without any script.
             hit_data = {"groups": collision_groups(project, scene), "actors": {}, "player": None}
+        if scene["type"] in menu_scene_types(project):
+            hit_data = None     # menu_screen.c registers no player collision (its actors' scripts run from natives)
         projectiles = projectile_scene(project, scene, shared["projectiles"][sid], scene_texts, a_hit, addresses, hit[1],
                                        shared["globalProjectiles"])
         if projectiles and projectiles[2]:
@@ -3113,10 +3374,13 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         moves = move_features(scene_text, model)
         cancel = "VM_ACTOR_MOVE_CANCEL" in scene_macros
         palette_slots = changed_slots(scene_texts, f"scene {scene['name']}")
+        if fsx is not None:
+            palette_slots = ALL_PALETTE_SLOTS    # Fade Street: every slot's colours come from its buffers
         files, report = engine_files(build_engine_scene(project, scene, sprite_switches=sprite_assets(scene_texts, shared["sprites"]), emotes=emote_assets(scene_texts, shared["emotes"]),
                                                         replace_ops=replace_ops(scene_texts), palette_slots=palette_slots,
                                                         color_variants=variants_used,
-                                                        sprite_palette_slots=changed_sprite_slots(scene_texts, f"scene {scene['name']}"),
+                                                        sprite_palette_slots=ALL_PALETTE_SLOTS if fsx is not None else
+                                                        changed_sprite_slots(scene_texts, f"scene {scene['name']}"),
                                                         projectiles=projectiles[0] if projectiles else (),
                                                         **scene_movers(scene_texts, model)), moves, actor_updates, cancel, topdown,
                                      actor_interactions, trigger_data, hit_data, shadow=True, text=scene_ui_on, track_front=second,
@@ -3132,10 +3396,13 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                                      actor_states=shared["statesOrder"] if "VM_ACTOR_SET_ANIM_SET" in scene_macros else None,
                                      sprite_states=shared["statesOrder"],
                                      read_positions="VM_ACTOR_GET_POS" in scene_macros, read_directions=("VM_ACTOR_GET_DIR" in scene_macros or "VM_ACTOR_GET_ANGLE" in scene_macros),
-                                     push="VM_ACTOR_MOVE_TO" in scene_macros, split_moves=bool(set(scene_macros) & set(MOVE_INSTRUCTIONS)), camera_shake="camera_shake_frames" in natives,
+                                     push="VM_ACTOR_MOVE_TO" in scene_macros, split_moves=bool(set(scene_macros) & set(MOVE_INSTRUCTIONS)), camera_shake=scene_shakes,
                                      resume=loads, camera_control=bool(set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}),
                                      camera_properties=any(n in memory for n in CAMERA_PROPERTIES),
-                                     scroll_bounds=any(n in memory for n in SCROLL_BOUNDS))
+                                     scroll_bounds=any(n in memory for n in SCROLL_BOUNDS), camera_ex=camx,
+                                     menu_cells=msx is not None and "b_prepareActorMenuState" in scene_text,
+                                     # the flag outlives a scene change: every scene reads it
+                                     menu_overlay=msx is not None and "prepareMenuState" in msx["natives"])
         ui_slots.append(len(scene_uis) if scene_ui_on else None)
         if scene_ui_on:
             check_tiles(report, f"scene {scene['name']}")
@@ -3220,7 +3487,11 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                                    palette_maps=palette_maps,
                                    color_variants=variant_maps if variants_used else None,
                                    system_natives=system_natives,
-                                   custom_projectiles=custom_vm(project, "\n".join(texts), projectile_used, memory, variable_ids))
+                                   custom_projectiles=custom_vm(project, "\n".join(texts), projectile_used, memory, variable_ids),
+                                   camera_ex=camx, collision_ex=colx, fade_street=fsx, menu_scene=menu_vm)
+    if fsx is not None:
+        from ..fade_street import check_scene
+        check_scene("the scenes", variants_used, any(uses_palette_patch(e) for e in engines))
     engine_c, link = link_scenes(engines, publish={"src/scene_actors.c": {} if set(macros) & {"VM_CAMERA_MOVE_TO", "VM_CAMERA_SET_POS"}
                                                 else {"cam_settings": "ngc_camera_settings"}},
                                  extra={"src/scene_actors.c": keep_source(used["hits"])
@@ -3317,6 +3588,18 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
             features.append(feature)
     features += link_features(macros)
     features += system_features
+    if camx is not None:
+        features.append("plugin:camera_ex")
+    if colx is not None:
+        from ..collision_ex import public_symbols as collision_ex_publics
+        features.append("plugin:collision_ex")
+        reports[0]["extra_publics"] = list(reports[0].get("extra_publics", ())) + collision_ex_publics(*colx)
+    if fsx is not None:
+        features.append("plugin:fade_street")
+    if msx is not None:
+        from ..menu_scene import public_symbols as menu_publics
+        features.append("plugin:menu_scene")
+        reports[0]["extra_publics"] = list(reports[0].get("extra_publics", ())) + menu_publics(msx)
     features += translated_features(project, features)
     units = select_units(features, "rom")
     start = index[project.settings["startSceneId"]]
@@ -3330,6 +3613,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
             *(["void ngc_scene_keep_boot(void);"] if used["hits"] else []),
             *(["void ngc_fight_stop(void);"] if fight_scenes else []),
             "void ngc_vm_frame_end(void);",
+            *(["void ngc_fs_scene(void);"] if fsx is not None else []),
             *(["unsigned char ngc_palette_hidden(void);"] if fades and not second else []),
             *(["void ngc_scene_stack_reset(void);"] if stack else []),
             *(["void ngc_vm_load(unsigned char slot);", "void ngc_actors_resume(void);"] if loads else []),
@@ -3358,6 +3642,8 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
              "    ngc_camera_update();",
              "    ngc_stream_load((short)(ngc_camera_x >> 5) - 80, (short)(ngc_camera_y >> 5) - (short)ngc_scene_half_h[k]);",
              "    ngc_actors_repaint((short)(ngc_camera_x >> 5), (short)(ngc_camera_y >> 5));",
+             *(["    ngc_fs_scene();  /* Fade Street: load_scene loads no palette, the buffers stay */"]
+               if fsx is not None else []),
              *(["    if (keep) ngc_vm_frame_end();  /* second decor: publish the new palette in VBlank */"]
                if second else ["    if (keep) ngc_vm_frame_end();  /* cut: publish the new palette in VBlank */"]
                if not fades else ["    if (keep && !ngc_palette_hidden()) ngc_vm_frame_end();  /* a cut: in VBlank too */"]),
@@ -3378,6 +3664,7 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
                 "    ngc_camera_update();",
                 "    ngc_stream_load((short)(ngc_camera_x >> 5) - 80, (short)(ngc_camera_y >> 5) - (short)ngc_scene_half_h[k]);",
                 "    ngc_actors_repaint((short)(ngc_camera_x >> 5), (short)(ngc_camera_y >> 5));",
+                *(["    ngc_fs_scene();"] if fsx is not None else []),
                 "    ngc_scroll_commit();", "    ngc_sprites_commit();", "    ngc_palette_show();", "}"]
                if loads else []),
              *(["void ngc_journal_forget(void);"] if save else []),
@@ -3424,6 +3711,9 @@ def generate_scenes(project, inits, graph, resources, variables, model, shared, 
         game = pause_state_game(game)
     if any(n in memory for n in CAMERA_PROPERTIES):
         game = camera_properties_game(game)
+    if "src/fight_data.c" in engine_c:
+        from ..fighting import fight_ram
+        gbvm_c, engine_c["src/fight_data.c"] = fight_ram(gbvm_c, engine_c["src/fight_data.c"])
     files = {"src/game.h": GAME_H, "src/game.c": "\n".join(game) + "\n", "src/gbvm.h": GBVM_H,
              "src/gbvm.c": share_timer0(gbvm_c) if "parallax" in features and {"text_shared", "text_cut"} & set(features)
              else gbvm_c, "GBVM_LICENSE.txt": runtime["license"], **engine_c}

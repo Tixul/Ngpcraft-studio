@@ -7,9 +7,22 @@ from io import StringIO
 from typing import Optional
 
 from .ast_nodes import (
-    ArrayType, EnumType, FloatType, FunctionType, IntType, PtrType, StructType,
+    ArrayType, BitFieldType, EnumType, FloatType, FunctionType, IntType, PtrType, StructType,
     Type, TypedefRef, UnionType, VoidType,
 )
+
+def _bf_width(f) -> Optional[int]:
+    bw = getattr(f, "bitwidth", None)
+    if bw is None or _os.environ.get("V2_NO_CHAMPS_DE_BITS"):
+        return None
+    v = getattr(bw, "value", None)
+    if not isinstance(v, int):
+        raise NotImplementedError(f"largeur de champ de bits non constante : {getattr(f, 'name', '?')}")
+    return v
+
+def a_champ_de_bits(st) -> bool:
+    return isinstance(st, StructType) and not isinstance(st, UnionType) \
+        and any(_bf_width(f) is not None for f in (st.fields or []))
 
 TYPE_VOID = 1
 TYPE_S8 = 2
@@ -157,6 +170,15 @@ class TacWriter:
                         self._register_type_id(key, qid)
                     return qid
             return TYPE_VOID
+        if isinstance(t, BitFieldType):
+            _base_id = self.type_id(t.bf_base if t.bf_base is not None else IntType(
+                nbytes=t.nbytes, signed=t.signed, kind=t.kind, typedef_alias=t.typedef_alias))
+            _cle = (_base_id, t.bf_ordinal, t.bf_width)
+            _bfs = self.__dict__.setdefault("_bf_ids", {})
+            if _cle not in _bfs or not self._cache_ok(_bfs[_cle]):
+                _bfs[_cle] = self.next_decl_id()
+                self._buf.write(f"\t{_bfs[_cle]},b,{_base_id},{t.bf_ordinal},{t.bf_width}\n")
+            return _bfs[_cle]
         if isinstance(t, IntType):
             return self._int_type_id(t)
         if isinstance(t, FloatType):
@@ -276,6 +298,8 @@ class TacWriter:
         return base_id
 
     def _ptr_type_id(self, t: PtrType) -> int:
+        if isinstance(t.target, BitFieldType):
+            return self.emit_user_ptr_wrapper(self.type_id(t.target))
         if isinstance(t.target, FunctionType):
             alias = getattr(t.target, "typedef_alias", None)
             if alias and alias in self._typedef_name_to_id:
@@ -501,10 +525,52 @@ class TacWriter:
     def get_struct_id(self, tag: str) -> Optional[int]:
         return self._struct_tag_to_id.get(tag)
 
+    def struct_layout(self, st: "StructType"):
+        out = []
+        offset = 0
+        cont = None
+        for f in (st.fields or []):
+            sz = self.sizeof_type(f.type)
+            align = min(sz, 2) if sz > 0 else 1
+            w = _bf_width(f)
+            if w is not None:
+                if w == 0:
+                    cont = None
+                    out.append((offset, None))
+                    continue
+                if cont is not None and cont[1] == sz and cont[2] + w <= sz * 8:
+                    out.append((cont[0], (cont[2], w, sz)))
+                    cont = (cont[0], sz, cont[2] + w)
+                    continue
+                out.append((offset, (0, w, sz)))
+                cont = (offset, sz, w)
+                offset += sz
+                continue
+            cont = None
+            if align > 0 and offset % align != 0:
+                offset += align - (offset % align)
+            out.append((offset, None))
+            if align > 0 and sz % align != 0:
+                sz += align - (sz % align)
+            offset += sz
+        if offset % 2 != 0:
+            offset += 1
+        return out, offset
+
+    def bitfield_type(self, f, bf) -> "BitFieldType":
+        base = f.type
+        return BitFieldType(nbytes=getattr(base, "nbytes", 2), signed=getattr(base, "signed", True),
+                            kind=getattr(base, "kind", "int"),
+                            typedef_alias=getattr(base, "typedef_alias", None),
+                            qualifiers=getattr(base, "qualifiers", frozenset()),
+                            bf_base=base, bf_ordinal=bf[0], bf_width=bf[1])
+
     def field_offsets(self, st: "StructType") -> list[int]:
         if isinstance(st, UnionType) and not _os.environ.get(
                 "V2_NO_UNION_OFFSET0"):
             return [0] * len(st.fields or [])
+        if a_champ_de_bits(st):
+            return [o for o, _bf in self.struct_layout(st)[0]]
         offs: list[int] = []
         offset = 0
         for f in (st.fields or []):
@@ -532,7 +598,14 @@ class TacWriter:
             self._autoref_attente = getattr(self, "_autoref_attente", set())
         field_records: list[tuple[str, int, int, bool, Optional[int]]] = []
         offset = 0
-        for f in (st.fields or []):
+        _lay = self.struct_layout(st) if a_champ_de_bits(st) else None
+        for _i, f in enumerate(st.fields or []):
+            if _lay is not None and _lay[0][_i][1] is not None:
+                _o, _bf = _lay[0][_i]
+                _bid = self.type_id(self.bitfield_type(f, _bf))
+                self.emit_user_ptr_wrapper(_bid)
+                field_records.append((f.name, _bid, _o * 8 + (_bf[2] * 8 - _bf[0] - _bf[1]), False, None))
+                continue
             if isinstance(f.type, StructType):
                 typedef_id = self._anon_struct_typedef.get(self._type_key(f.type))
                 field_type_id = typedef_id if typedef_id is not None else self.type_id(f.type)
@@ -551,7 +624,8 @@ class TacWriter:
             align = min(sz, 2) if sz > 0 else 1
             if align > 0 and offset % align != 0:
                 offset += align - (offset % align)
-            field_records.append((f.name, field_type_id, offset, isinstance(f.type, ArrayType), elem_id))
+            field_records.append((f.name, field_type_id, offset if _lay is None else _lay[0][_i][0],
+                                  isinstance(f.type, ArrayType), elem_id))
             if align > 0 and sz % align != 0:
                 sz += align - (sz % align)
             offset += sz
@@ -587,6 +661,8 @@ class TacWriter:
                 self._typedef_ptr_wrapper_cache[field_type_id] = wrapper_id
         if offset % 2 != 0:
             offset += 1
+        if _lay is not None:
+            offset = _lay[1]
         nfields = len(field_records)
         tag = st.tag or ""
         self._buf.write(f'\t{struct_id},s,"{tag}",{offset},{nfields}\n')
@@ -704,6 +780,8 @@ class TacWriter:
         if isinstance(t, StructType):
             if not t.fields:
                 return 0
+            if a_champ_de_bits(t):
+                return self.struct_layout(t)[1]
             sz = 0
             for f in t.fields:
                 fs = self.sizeof_type(f.type)

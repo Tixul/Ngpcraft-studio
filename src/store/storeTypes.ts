@@ -27,6 +27,11 @@ export interface RootState {
   webTemplates: import("./features/webTemplates/webTemplatesState").WebTemplatesState;
   // NgpCraft: ngpcraft.json of the open project.
   ngpcraft: import("./features/ngpcraft/ngpcraftState").NgpcraftState;
+  // NgpCraft: the fighters (fighters/*.json) and what their section shows.
+  fightersDoc: StateWithHistory<
+    import("./features/fighters/fightersState").FightersState
+  >;
+  fightersView: import("./features/fighters/fightersState").FightersViewState;
 }
 
 export type AppThunk<ReturnType = void> = ThunkAction<

@@ -1,0 +1,35 @@
+{
+ "format": "ngpcraft-translated-plugin/1",
+ "id": "fade_street",
+ "name": "Fade Street",
+ "upstream": {
+  "repository": "https://github.com/Mico27/gbs-fadestreet",
+  "commit": "4.3.4",
+  "path": "plugins.gbstudio.dev Mico27/FadeStreetPlugin/plugin.zip, version 4.3.4 (engine/ only; engineAlt variants for ContinuousScene / MetaTile / SceneStackEx / ScreenScroll not translated)",
+  "license": "MIT (fade_street.c: Zero-Clause BSD)",
+  "copyright": "Mico27; fade_street.c Gearfo (gearfo.itch.io/fade-street)",
+  "engine_of_origin": "GB Studio 4.3.x (engine 4.3.0-e1), the V3 core's own"
+ },
+ "engine_files": {
+  "engine/engine.json": "f0537691d1a52ec3ed6e89fe71bc79fdc7ed0477f3fdbc301f52fa8fed780047",
+  "engine/include/fade_street.h": "5fb0cc0dd8ede4824cdc49e6de4b4438dea6e31fbb947987af791b638f6ec3bc",
+  "engine/src/core/data_manager.c.patch": "8f828564f5fdbff31180ff7d6698d9ca4d8084de2cee08cb1855137134d41c4e",
+  "engine/src/core/fade_manager.c.patch": "b8f8673d85fc4def61356016940d57df467d346d0f2cab91634cf0fb41143cae",
+  "engine/src/core/interrupts.c.patch": "8c033efdb7865a78ad0f6da33dbc585e417539258e6bff1fbafe01420a6d9ea6",
+  "engine/src/core/README": "4652a3317c46bfafb64c709b67bb12095f790e81a03ed0b58809a1b590331d86",
+  "engine/src/core/vm_palette.c.patch": "57c7efaa33e259e77b187e8953d2e1b24d870705e114424f65065bd810368b9c",
+  "engine/src/fade_street/fade_street.c": "2dfb1c263a8e5d81dda642abf9b8587dde5f60cca0358dff170e2bb2cadf1a63"
+ },
+ "fields": [],
+ "memory_fields": false,
+ "script_variables": [],
+ "requires": [],
+ "replaces": {},
+ "natives": [
+  "set_single_sprite_colour",
+  "set_single_bkg_colour",
+  "set_all_palettes"
+ ],
+ "change": "ngpcraft/fade_street.py: load_scene loads no palette; fade_init whitens both buffers, the other fade functions do nothing; VM_LOAD_PALETTE always fills its buffer, copied in the VBlank; three natives. Refused: mono project, NR50 volume event, NGPC colour variants, recycled palettes.",
+ "refused_natives": []
+}

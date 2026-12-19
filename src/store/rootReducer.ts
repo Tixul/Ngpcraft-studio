@@ -19,6 +19,10 @@ import trackerDocument from "./features/trackerDocument/trackerDocumentState";
 import debug from "./features/debugger/debuggerState";
 import webTemplates from "./features/webTemplates/webTemplatesState";
 import ngpcraft from "./features/ngpcraft/ngpcraftState";
+import {
+  fightersViewReducer as fightersView,
+  undoableFighters,
+} from "./features/fighters/fightersState";
 import { TRACKER_REDO, TRACKER_UNDO } from "consts";
 
 let lastEntityUndoStateTime = 0;
@@ -91,6 +95,9 @@ const rootReducer = combineReducers({
   assets,
   webTemplates,
   ngpcraft,
+  // NgpCraft: the fighters (fighters/*.json), undone apart, as the tracker.
+  fightersDoc: undoableFighters,
+  fightersView,
 });
 
 export default rootReducer;

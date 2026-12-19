@@ -13,7 +13,10 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import styled from "styled-components";
 import { DMG_PALETTE, TILE_SIZE } from "consts";
 import { useAppSelector } from "store/hooks";
-import { backgroundSelectors } from "store/features/entities/entitiesSelectors";
+import {
+  backgroundSelectors,
+  sceneSelectors,
+} from "store/features/entities/entitiesSelectors";
 import { hex2NgpcRgb } from "shared/lib/ngpcraft/color";
 import { assetURL } from "shared/lib/helpers/assets";
 import { MonoBGPPalette, Palette } from "shared/lib/resources/types";
@@ -86,7 +89,9 @@ export const NgpcSecondBackgroundPreview = ({
   const nativeColours = useAppSelector(
     (state) =>
       !!background &&
-      (isNgpcNativeBackground(state.ngpcraft.extension, background.id) ||
+      // The bars of a fight: in the PNG's colours (V3 scene_assets).
+      (sceneSelectors.selectById(state, sceneId)?.type === "FIGHTING" ||
+        isNgpcNativeBackground(state.ngpcraft.extension, background.id) ||
         (!!background.autoColor && !previewAsMono)),
   );
 
