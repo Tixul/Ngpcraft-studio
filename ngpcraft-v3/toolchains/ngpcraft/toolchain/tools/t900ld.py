@@ -663,6 +663,7 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
         return sym_val
 
     obj_local_syms: dict[str, dict[str, int]] = {}
+    obj_statiques: dict[str, dict[str, int]] = {}
 
     for obj_path, publics, externs, raw_symbols, obj_secs, sym_secs in loaded_objs:
         for sym_name in publics:
@@ -684,6 +685,7 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
                 continue
             local_syms[sym_name] = _remap_sym(sym_val, obj_secs, sec_hint=sym_secs.get(sym_name))
         obj_local_syms[obj_path] = local_syms
+        obj_statiques[obj_path] = {k: v for k, v in local_syms.items() if k not in externs}
 
     linker_symbols: dict[str, int] = {}
 
@@ -768,7 +770,9 @@ def link(obj_files: list, lcf_path: str, output_bin: str,
             if sec.ram_addr is not None and plan_tulink is not None:
                 instr_end_abs = sec.ram_addr + instr_end
 
-            target = full_symbols.get(sym)
+            target = obj_statiques.get(sec.obj_file, {}).get(sym)
+            if target is None:
+                target = full_symbols.get(sym)
             if target is None:
                 target = obj_local_syms.get(sec.obj_file, {}).get(sym)
             if target is None:

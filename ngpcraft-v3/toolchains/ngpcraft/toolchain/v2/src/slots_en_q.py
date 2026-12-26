@@ -44,6 +44,23 @@ def _sans_retour(ins, haut):
 def _asm_lit_xsp(l):
     return bool(_RE_ASM_LIT_XSP.match(l)) and not _coupe("", "V2_NO_ASM_LIT_XSP")
 
+_MN_ASM_INTERDITS = {"push", "pop", "ret", "reti", "retd", "call", "cal", "calr", "j", "jp", "jr", "jrl", "djnz",
+                     "link", "unlk", "pushw", "popw"}
+
+def _asm_opaque(l):
+    if _coupe("", "V2_NO_SLOTS_Q_ASM_OPAQUE"):
+        return False
+    c = l.split(";")[0].strip().lower()
+    if not c or ":" in c or "$" in c or c.startswith("."):
+        return False
+    p = c.split(None, 1)
+    if p[0] in _MN_ASM_INTERDITS or not re.fullmatch(r"[a-z]+", p[0]):
+        return False
+    for tok in re.findall(r"\b[a-z_][a-z0-9_]*\b", p[1] if len(p) > 1 else ""):
+        if tok.startswith(("x", "q", "rx", "rq", "ix", "iy", "iz")) or "sp" in tok:
+            return False
+    return True
+
 _RE_SLOT = re.compile(r"^\(XSP(?:\+0x([0-9a-f]+))?\)$")
 _RE_MEM_LUE = re.compile(r"\(XSP(?:\+0x[0-9a-f]+)?\)")
 _RE_IMM = re.compile(r"^-?(?:0x[0-9a-f]+|\d+)$")
@@ -139,6 +156,8 @@ def _t_mort(lines, i, tr):
             if not corps or corps.endswith(":"):
                 k += 1
                 continue
+            if not lines[k].startswith("\t") and _asm_opaque(lines[k]):
+                return False
             if corps.startswith("$"):
                 return False
             p = corps.split(None, 1)
@@ -240,6 +259,8 @@ def _loger(lines, candidats, cadre, nom=""):
             ins.append((i, m.group(1), _ops(m.group(2)), m.group(3) or ""))
         elif _asm_lit_xsp(l):
             continue
+        elif _asm_opaque(l):
+            ins.append((i, "asm", [], ""))
         elif l.strip() and not l.lstrip().startswith(";"):
             raise _Abandon(l)
     n = len(ins)
@@ -496,7 +517,7 @@ def _loger(lines, candidats, cadre, nom=""):
     if retirees:
         acces = {p: a for p, a in acces.items() if p not in retirees}
         toile, membres, lus_avant, vout, dfn, vin = toiles_et_vie(acces)
-    appels = [p for p, x in enumerate(ins) if x[1] in ("cal", "calr", "call")]
+    appels = [p for p, x in enumerate(ins) if x[1] in ("cal", "calr", "call", "asm")]
     swis = [p for p, x in enumerate(ins) if x[1] == "swi"]
     traverse = set().union(*(vout[p] for p in appels))
     interdit = set().union(*(vout[p] for p in swis))
@@ -712,6 +733,8 @@ def _compacter(lines, cadre, objets=(), nom="", seulement_morts=False):
             ins.append((i, m.group(1), _ops(m.group(2)), m.group(3) or ""))
         elif _asm_lit_xsp(l):
             continue
+        elif _asm_opaque(l):
+            ins.append((i, "asm", [], ""))
         elif l.strip() and not l.lstrip().startswith(";"):
             raise _Abandon(l)
     n = len(ins)

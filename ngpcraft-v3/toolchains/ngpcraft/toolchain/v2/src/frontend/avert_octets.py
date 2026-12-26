@@ -107,8 +107,8 @@ def analyser(tac: str, fichier: str = "?") -> list[str]:
         if op in ("=", "+=", "-=") and a2.startswith("T") and a2 in risque:
             dnom, dtid = info(a1)
             if taille(temps.get(a1) if a1.startswith("T") else dtid) >= 2:
-                if a2 in produit_ok and not _SIGNE_BASE.get(base(dtid if not a1.startswith("T")
-                                                                 else temps.get(a1)), True):
+                if a2 in produit_ok and _SIGNE_BASE.get(base(dtid if not a1.startswith("T") else temps.get(a1)), True) \
+                        == _SIGNE_BASE.get(base(temps.get(a2)), False):
                     continue
                 if a1.startswith("T") and op == "=":
                     elargi[a1] = risque[a2]

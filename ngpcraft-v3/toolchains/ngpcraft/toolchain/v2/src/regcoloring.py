@@ -446,10 +446,12 @@ def apply_to_allocation(vregs: dict[str, VregInfo], alloc) -> int:
     def name_of(cid: int) -> str:
         return (R8_TO_R16_PARENT[cid] if cid < 0x20 else phys_reg_name(cid))
 
+    import os as _os
+    _adr = frozenset() if _os.environ.get("V2_NO_COLORIAGE_ADRESSE") else getattr(alloc, "adresses", frozenset())
     final: dict[str, int] = {raw: v.color for raw, v in vregs.items()
-                             if is_safe(v.color)}
+                             if is_safe(v.color) and raw not in _adr}
     a_recolorier = [raw for raw, v in vregs.items()
-                    if raw in alloc.mapping or v.color >= 0]
+                    if (raw in alloc.mapping or v.color >= 0) and raw not in _adr]
     spill: set[str] = set()
     for raw in sorted(a_recolorier):
         if raw in final:
@@ -489,7 +491,7 @@ def apply_to_allocation(vregs: dict[str, VregInfo], alloc) -> int:
     for raw, cid in final.items():
         alloc.mapping[raw] = name_of(cid)
         alloc.spilled.discard(raw)
-    alloc.spilled |= {r for r in spill if r not in final}
+    alloc.spilled |= {r for r in spill if r not in final} | {r for r in _adr if r in vregs}
     return len(final)
 
 def precolor_call_results(vregs: dict[str, VregInfo], fn) -> None:

@@ -456,6 +456,9 @@ class TacWriter:
     def _array_type_id(self, t: "ArrayType") -> int:
         from .ast_nodes import IntLiteral
         count = t.size.value if isinstance(t.size, IntLiteral) else -1
+        if t.size is not None and count < 0 and not _os.environ.get("V2_NO_DIMENSION_SIZEOF"):
+            raise ValueError("dimension de tableau négative ou non calculée à la compilation "
+                             f"(ligne {getattr(t.size, 'line', '?')})")
         key = self._type_key(t)
         _portee = not _os.environ.get("V2_NO_QUALIF_PORTEE")
         if count != -1:

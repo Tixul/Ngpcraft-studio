@@ -150,6 +150,8 @@ def _analyser(l, ctx):
                     ins.wmust |= msk
                     ins.classe = "non"
             return 0
+        if re.fullmatch(r"S\d+", u):
+            return 0
         if re.fullmatch(r"(X?[A-Z]{1,2}[0-3]|R[A-Z]{1,2}[0-3])", u) or u in ("F", "F'", "SR", "PC"):
             raise _Inconnu(l)
         noms, _ecr = _regs_memoire("(" + o + ")")
@@ -163,6 +165,11 @@ def _analyser(l, ctx):
         cc = ops[0].lower() if len(ops) == 2 and ops[0].lower() in _CC else None
         cible = ops[-1] if ops else ""
         if not re.fullmatch(r"\w+", cible):
+            m = re.search(r";@cibles (\S+)", l)
+            if m and not cc and all(x in ctx["labels"] for x in m.group(1).split(",")):
+                lit_op(0, cible)
+                ins.kind, ins.cible, ins.classe = "jump", tuple(m.group(1).split(",")), ""
+                return ins
             raise _Inconnu(l)
         if cc:
             ins.reads |= F
@@ -199,6 +206,10 @@ def _analyser(l, ctx):
         else:
             ins.kind = "ret"
         ins.reads |= ctx["vivant_ret"]
+        m = re.search(r";@ret (\S+)", l)
+        if m:
+            ins.reads &= ~REG["XHL"]
+            ins.reads |= REG.get(m.group(1), 0)
         ins.classe = ""
         return ins
     if base in ("cal", "calr"):
@@ -216,6 +227,10 @@ def _analyser(l, ctx):
             if ctx["abi_ixiy"]:
                 ins.wmay |= REG["XIX"] | REG["XIY"]
             ins.wmay |= F
+            m = re.search(r";@lit (\S+)", l)
+            if m:
+                for x in m.group(1).split(","):
+                    ins.reads |= REG[x]
             return ins
         ins.reads |= TOUT
         ins.wmay |= TOUT
@@ -256,14 +271,12 @@ def _analyser(l, ctx):
             raise _Inconnu(l)
         if any(o.upper() in _IGNORES for o in ops):
             ins.classe = ""
-        ins.reads |= F
         ins.wmay |= F
         return ins
     if base in ("neg", "cpl"):
         if len(ops) != 1:
             raise _Inconnu(l)
         lit_op(0, ops[0], ecrit=True)
-        ins.reads |= F
         ins.wmay |= F
         return ins
     if base in ("extz", "exts"):
@@ -298,7 +311,6 @@ def _analyser(l, ctx):
             raise _Inconnu(l)
         if base in ("rl", "rr"):
             ins.reads |= F
-        ins.reads |= F
         ins.wmay |= F
         return ins
     if base in ("mul", "muls", "div", "divs"):
@@ -312,7 +324,6 @@ def _analyser(l, ctx):
         ins.wmust |= d
         lit_op(1, ops[1])
         if base.startswith("div"):
-            ins.reads |= F
             ins.wmay |= F
         ins.classe = "non"
         return ins
@@ -354,7 +365,6 @@ def _analyser(l, ctx):
         if len(ops) != 2:
             raise _Inconnu(l)
         lit_op(1, ops[1])
-        ins.reads |= F
         ins.wmay |= F
         return ins
     if base in ("set", "res", "chg"):
@@ -400,7 +410,7 @@ class _Fonction:
         self.pred = [[] for _ in range(n)]
         for k, i in enumerate(self.ins):
             if i.kind in ("jump",):
-                s = [labels[i.cible]]
+                s = [labels[c] for c in i.cible] if isinstance(i.cible, tuple) else [labels[i.cible]]
             elif i.kind == "cjump":
                 s = [labels[i.cible]] + ([k + 1] if k + 1 < n else [])
             elif i.kind in ("ret", "ext"):

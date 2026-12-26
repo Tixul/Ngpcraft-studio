@@ -348,6 +348,18 @@ class Parser:
             t.qualifiers = frozenset(qualifiers)
         return t
 
+    def _etiquette_locale(self, tag: str, definie: bool) -> str:
+        pile = self.__dict__.get("_portees_tags") or []
+        if not pile or _genv_p("V2_NO_ETIQUETTE_LOCALE"):
+            return tag
+        if definie:
+            self._n_tags_locaux = getattr(self, "_n_tags_locaux", 0) + 1
+            pile[-1][tag] = f"{tag}__L{self._n_tags_locaux}"
+        for portee in reversed(pile):
+            if tag in portee:
+                return portee[tag]
+        return tag
+
     def _parse_struct_or_union(self, is_struct: bool) -> Type:
         self._advance()
         tag: Optional[str] = None
@@ -355,6 +367,8 @@ class Parser:
             tag = self._advance().value
 
         fields: Optional[list[FieldDecl]] = None
+        if tag:
+            tag = self._etiquette_locale(tag, self._check(TokenId.PUNCT_LBRACE))
         if self._match(TokenId.PUNCT_LBRACE) is not None:
             fields = []
             while not self._check(TokenId.PUNCT_RBRACE, TokenId.EOF):
@@ -462,6 +476,12 @@ class Parser:
                                 _c.element = suffixed
                             suffixed = _c
                         return name, suffixed
+            if self._check(TokenId.PUNCT_LPAREN) and isinstance(inner_type, FunctionType) \
+                    and isinstance(inner_type.return_type, PtrType) and not getattr(inner_type, "_est_pointeur", False) \
+                    and not os.environ.get("V2_NO_RETOUR_PTR_FONCTION"):
+                _, _fn = self._parse_declarator_suffix("", inner_type.return_type)
+                _fn._est_pointeur = True
+                return name, FunctionType(return_type=_fn, params=inner_type.params, varargs=inner_type.varargs)
             if self._check(TokenId.PUNCT_LPAREN):
                 _dims, _t = [], inner_type
                 while isinstance(_t, ArrayType):
@@ -542,6 +562,7 @@ class Parser:
 
     def _parse_compound_statement(self) -> Compound:
         start = self._expect(TokenId.PUNCT_LBRACE, "{")
+        self.__dict__.setdefault("_portees_tags", []).append({})
         decls: list[Decl] = []
         stmts: list[Stmt] = []
         while self._can_start_declaration():
@@ -553,6 +574,7 @@ class Parser:
         while not self._check(TokenId.PUNCT_RBRACE, TokenId.EOF):
             stmts.append(self._parse_statement())
         end = self._expect(TokenId.PUNCT_RBRACE, "}")
+        self._portees_tags.pop()
         return Compound(line=start.line, col=start.col,
                         end_line=end.line, end_col=end.col,
                         decls=decls, stmts=stmts)
@@ -862,6 +884,13 @@ class Parser:
             return Sizeof(line=t.line, col=t.col, arg=expr)
         return self._parse_postfix()
 
+    @staticmethod
+    def _champ_de(t, e, champ):
+        if isinstance(e, Conditional) and not _genv_p("V2_NO_CHAMP_DE_TERNAIRE"):
+            return Conditional(line=e.line, col=e.col, cond=e.cond, then_val=Parser._champ_de(t, e.then_val, champ),
+                               else_val=Parser._champ_de(t, e.else_val, champ))
+        return MemberAccess(line=t.line, col=t.col, obj=e, field=champ, arrow=False)
+
     def _parse_postfix(self) -> Expr:
         e = self._parse_primary()
         while True:
@@ -885,7 +914,7 @@ class Parser:
             if t.id == TokenId.PUNCT_DOT:
                 self._advance()
                 fname = self._expect(TokenId.IDENTIFIER, "field name").value
-                e = MemberAccess(line=t.line, col=t.col, obj=e, field=fname, arrow=False)
+                e = self._champ_de(t, e, fname)
                 continue
             if t.id == TokenId.OP_ARROW:
                 self._advance()

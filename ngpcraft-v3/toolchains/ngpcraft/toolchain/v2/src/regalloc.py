@@ -721,7 +721,9 @@ def _coalesce_groups(fn: Function, fl: FunctionLiveness,
         return y in fl.live_out.get(bb.bid, ())
 
     def groupe_meurt_ici(a1: str, it, bb, idx: int) -> bool:
+        _redef = not _genv("V2_NO_MORT_PAR_REDEF")
         return all(dies_here(m, it) or _mort_apres(m, bb, idx)
+                   or (_redef and not _relu_avant_redef(m, bb, idx))
                    for m in membres.get(find(a1), [find(a1)]))
 
     for v in fl.intervals:
@@ -1266,6 +1268,7 @@ def allocate(fn: Function, fl: FunctionLiveness | None = None,
                    if v in fl.intervals and 0 < _local_sz.get(v, 0) <= _borne_adr}
     for _v in _addr_taken:
         alloc.spilled.add(_v)
+    alloc.adresses = frozenset(_addr_taken)
     import os as _os_ag
     _agregats: set = set()
     if mod is not None and not _os_ag.environ.get("V2_NO_AGREGAT_HORS_ALLOC"):

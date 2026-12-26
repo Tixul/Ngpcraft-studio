@@ -24,6 +24,7 @@ from tac_parser import (
 from cfg import CFG, build_cfg
 from liveness import compute_liveness
 from ordset import OrderedSet
+import lectures_perimees
 from regalloc import (
     allocate, Allocation, find_scaled_addr_chains,
 )
@@ -164,9 +165,13 @@ class InstrSelector:
         self.mod = mod
         self._ca_types = self._reecrire_const_adr_valeurs(fn)
         self._reecrire_div_composee(fn)
+        self._cmp_long_hors_plage()
         self._force_sauve = tuple(force_sauve or ())
         self.cfg = build_cfg(fn)
         self.fl = compute_liveness(fn, self.cfg, mod)
+        for _v, _bancs in _BANCS_INTERDITS.get(fn.name, {}).items():
+            if _v in self.fl.intervals:
+                self.fl.intervals[_v].forbidden |= _bancs
         gc_flag = bool(use_graph_coloring) if use_graph_coloring is not None \
             else False
         self._gc_flag = gc_flag
@@ -421,6 +426,8 @@ class InstrSelector:
                         if _o is not None and _o.kind == OperandKind.PARAM:
                             _fin[_o.raw] = _p
                     _p += 1
+            for _praw in list(_fin):
+                _fin[_praw] = self._fin_avec_boucles(_fin[_praw])
             for _attr, _fam in (('_a_param', 'WA'), ('_c_param', 'BC'),
                                 ('_e_param', 'DE')):
                 _praw = getattr(self, _attr, None)
@@ -930,6 +937,23 @@ class InstrSelector:
                 return praw
         return None
 
+    def _fin_avec_boucles(self, fin: int) -> int:
+        if _genv("V2_NO_HOIST_BOUCLE") or fin < 0:
+            return fin
+        debut, p = {}, 0
+        for b in self.cfg.blocks:
+            debut[b.bid] = p
+            p += len(b.items)
+        arriere = [(debut[s], debut[b.bid] + len(b.items) - 1) for b in self.cfg.blocks for s in b.succ
+                   if s in debut and debut[s] <= debut[b.bid]]
+        change = True
+        while change:
+            change = False
+            for d, f in arriere:
+                if d <= fin < f:
+                    fin, change = f, True
+        return fin
+
     def _detect_c_param(self) -> str | None:
         items = [it for bb in self.cfg.blocks for it in bb.items]
         if any(isinstance(it, (Call, CallArg)) for it in items):
@@ -1202,7 +1226,7 @@ class InstrSelector:
                                  OperandKind.PARAM):
                 return False
             r = self.reg(q.a2)
-            return r in ("HL", "L")
+            return r in ("HL", "L") and not self._rendu_plus_large(q)
 
         def exit_owned_by_guard(fb_bid, cur_bid):
             for pbid in by_bid[fb_bid].pred:
@@ -1332,7 +1356,8 @@ class InstrSelector:
                         nxt = fb
                     elif fb is not None and fb in by_bid \
                             and is_jmp_only(by_bid[fb]) \
-                            and taken is not None and taken not in done:
+                            and taken is not None and taken not in done \
+                            and (taken != fb or self._coupe("V2_NO_SAUT_SUR_SA_CHUTE")):
                         jt_lbl = last_branch(by_bid[fb]).target
                         self._inverted[bid] = jt_lbl
                         self._absorbed.add(fb)
@@ -1423,6 +1448,8 @@ class InstrSelector:
                     if b.label is None:
                         continue
                     if not all(isinstance(it, FuncEnd) for it in b.items):
+                        continue
+                    if not b.items and b.falls_through and not self._coupe("V2_NO_EXIT_BLOC_VIDE"):
                         continue
                     has_ft_pred = False
                     _preds_b = list(b.pred)
@@ -1618,6 +1645,9 @@ class InstrSelector:
             if q_mem.a1.kind != OperandKind.DEREF or q_mem.a1.base is None:
                 return False
             if q_store.a1.kind != OperandKind.DEREF or q_store.a1.base is None:
+                return False
+            if any(o.a1.base.raw in self._field_base_param
+                   and self._ptr_reg.get(o.a1.base.raw) in ("XWA", "XBC", "XDE", "XHL") for o in (q_mem, q_store)):
                 return False
             return self._deref_addr(q_mem.a1.base) == self._deref_addr(q_store.a1.base)
 
@@ -2042,6 +2072,17 @@ class InstrSelector:
                         ecrits.add(b)
         for b in ecrits:
             self._x_ecrit[b] = self._x_tick
+        _r = self.__dict__.setdefault("_x_ecrit_reel", {})
+        _b0 = self._banc_x(ops[0]) if mn in ("ld", "lda") and ops and not ops[0].startswith("(") else None
+        for b in (ecrits & {_b0} if _b0 else ecrits):
+            _r[b] = self._x_tick
+        _b1 = self._banc_x(ops[0]) if len(ops) == 2 and not ops[0].startswith("(") \
+            and mn in ("ld", "lda", "and", "or", "xor", "add", "adc", "sub", "sbc") else None
+        _r = self.__dict__.setdefault("_x_ecrit_alu", {})
+        _avant_alu = {b: _r.get(b, 0) for b in ecrits}
+        for b in (ecrits & {_b1} if _b1 else ecrits):
+            _r[b] = self._x_tick
+        self._suivre_empiles(mn, ops, ecrits, _r, _avant_alu)
         if mn == "ld" and len(ops) == 2 and ops[0].startswith("(XSP") \
                 and ops[1] in self._XLOW16:
             _m = re.match(r"\(XSP(?:\+0x([0-9a-fA-F]+))?\)$", ops[0])
@@ -2054,7 +2095,9 @@ class InstrSelector:
                 _d[b] = self._x_tick
         elif ops and mn not in self._MNEM_SANS_ECRITURE \
                 and not ops[0].startswith("("):
-            b = self._banc_x(ops[0])
+            _dst2 = ops[1] if len(ops) == 2 and mn in self._MNEM_DEST2 \
+                and not self._coupe("V2_NO_DEST_DEUXIEME") else ops[0]
+            b = None if _dst2.startswith("(") else self._banc_x(_dst2)
             if b:
                 _d[b] = self._x_tick
         if mn == "ld" and len(ops) == 2 and ops[0].startswith("(XSP+0x") \
@@ -2064,6 +2107,63 @@ class InstrSelector:
             except ValueError:
                 return
             self._case_rangee[off] = (ops[1], self._x_tick, self._pos_cur)
+
+    def _suivre_empiles(self, mn: str, ops: list, ecrits: set, alu: dict, avant: dict) -> None:
+        if self._coupe("V2_NO_POP_REND"):
+            return
+        haut = self.__dict__.setdefault("_x_haut_ecrit", {})
+        pile = self.__dict__.setdefault("_empiles", [])
+        r = ops[0] if len(ops) == 1 else None
+        x = self._banc_x(r) if r and not r.startswith("(") else None
+        if mn == "push":
+            pile.append((r, alu.get(x, 0) if x else 0, haut.get(x, 0) if x else 0))
+            return
+        if mn == "pop":
+            e = pile.pop() if pile else None
+            if x and e is not None and e[0] == r and (r == x or r == self._XLOW16.get(x) and haut.get(x, 0) == e[2]):
+                alu[x] = e[1]
+                if r == x:
+                    haut[x] = e[2]
+            elif x and r == x:
+                haut[x] = self._x_tick
+            return
+        if mn.startswith(("push", "pop", "ret", "link", "unlk")) or "XSP" in ops:
+            pile.clear()
+        for b in ecrits:
+            if mn.startswith("cal") or mn in ("swi", "exx") or not ops \
+                    or any(o == b or o.startswith("Q") or o.startswith("(") and b in o for o in ops):
+                haut[b] = self._x_tick
+
+    _MNEM_DEST2 = frozenset(("inc", "dec", "sla", "sra", "sll", "srl", "rl", "rr", "rlc", "rrc", "set", "res", "chg",
+                             "scc"))
+
+    def _cases_rangees_sures(self) -> dict:
+        if not self._case_rangee:
+            return {}
+        if self.__dict__.get("_defs_bloc_cfg") is not self.cfg:
+            defs, bornes = {}, {}
+            for b in self.cfg.blocks:
+                ps = [self._pos_of_item[id(it)] for it in b.items if id(it) in self._pos_of_item]
+                if ps:
+                    bornes[b.bid] = (min(ps), max(ps))
+                for it in b.items:
+                    if isinstance(it, Quad):
+                        for d in self._definis_par(it):
+                            defs.setdefault(d.raw, []).append(b.bid)
+            self._defs_bloc_cfg, self._defs_bloc, self._bornes_bloc = self.cfg, defs, bornes
+        out = {}
+        for t, x in self._ptr_reg.items():
+            off = self._spill_off.get(t)
+            rec = self._case_rangee.get(off) if off is not None else None
+            iv = self.fl.intervals.get(t)
+            d = self._defs_bloc.get(t, ())
+            if rec is None or rec[0] != x or rec[2] is None or iv is None or rec[2] < iv.start or len(d) != 1 \
+                    or self.alloc.mapping.get(t) is not None or self._spill_slot_size(t) < 4:
+                continue
+            bo = self._bornes_bloc.get(d[0])
+            if bo is not None and bo[0] <= iv.start <= bo[1] and bo[0] <= rec[2] <= bo[1]:
+                out[off] = rec
+        return out
 
     def _cache_ptr_perime(self, t: str) -> bool:
         x = self._ptr_reg.get(t)
@@ -2082,6 +2182,18 @@ class InstrSelector:
         if not self._coupe("V2_NO_ABRI_RESULTAT_U32"):
             self._x_tenu[x] = (t, self._x_ecrit.get(x, 0))
 
+    def _preuve_rangee(self, x: str):
+        if self._coupe("V2_NO_PREUVE_APRES_APPEL"):
+            return None
+        t = self._x_tenu.get(x)
+        b = self._loaded_base.get(x) or (t[0] if t is not None and t[1] == self._x_ecrit.get(x, 0) else None)
+        return b if b and b[:1] == "T" and self._ptr_reg.get(b) == x else None
+
+    def _rendre_preuve(self, x: str, pv) -> None:
+        if pv is not None:
+            self._noter_tenu(x, pv)
+            self._loaded_base[x] = pv
+
     def _re_lu_apres(self, q) -> bool:
         if q.re is None or q.re.kind != OperandKind.TEMP or q.re.raw not in self._used:
             return False
@@ -2097,10 +2209,127 @@ class InstrSelector:
                 or q.re.kind != OperandKind.TEMP:
             return
         x = self._ptr_reg.get(q.re.raw)
+        if q.op == "=" and q.a2 is not None and q.a2.raw in self.__dict__.get("_desaccord", ()) and x is not None \
+                and self._ptr_reg.get(q.a2.raw) == x and self._type_size(self._op_type(q.re)) in (
+                    (4,) if self._coupe("V2_NO_DESACCORD_MOT") else (2, 4) if self._coupe("V2_NO_COPIE_ABSORBEE_OCTET")
+                    else (1, 2, 4)) \
+                and self.__dict__.get("_x_dest_ecrit", {}).get(self._banc_x(self.alloc.mapping.get(q.re.raw) or ""), 0) <= tick_avant \
+                and q.re.raw not in self._temp_override and not self._coupe("V2_NO_DESACCORD_DERNIER"):
+            self._desaccord.add(q.re.raw)
+        self._copie_absorbee(q, x, tick_avant)
         _ecr = self._x_ecrit if self._coupe("V2_NO_TENU_DEST_SEULE") \
             else self.__dict__.get("_x_dest_ecrit", {})
         if x in self._XLOW16 and _ecr.get(x, 0) > tick_avant:
             self._noter_tenu(x, q.re.raw)
+            if not self._temp_multi_def(q.re.raw):
+                self.__dict__.setdefault("_tenus_def", {})[q.re.raw] = (x, self._x_tick)
+            m = self.alloc.mapping.get(q.re.raw)
+            mx = self._X_OF.get(m) or (m if m in self._XLOW16 else None)
+            _aide = _ecr.get(mx, 0) == _ecr[x] and x == "XHL" and not self._coupe("V2_NO_DESACCORD_DERNIER")
+            _mot = q.op == "=" and not self._coupe("V2_NO_DESACCORD_MOT")
+            if mx is not None and mx != x and self.fn.temps.get(q.re.index) in ((8, 9, 4, 5, 6, 7) if _aide or _mot else (8, 9)) \
+                    and q.re.raw not in self._temp_override and not self._coupe("V2_NO_DESACCORD_BANC") \
+                    and (_ecr.get(mx, 0) <= tick_avant or (
+                        not self._coupe("V2_NO_DESACCORD_DERNIER")
+                        and (_ecr[mx] < _ecr[x] or (_ecr[mx] == _ecr[x] and x == "XHL")))):
+                self.__dict__.setdefault("_desaccord", set()).add(q.re.raw)
+
+    def _copie_absorbee(self, q, x, tick_avant: int) -> None:
+        nul = lambda o: o is not None and o.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW, OperandKind.IMM_L,
+                                                     OperandKind.IMM_LU) and not o.index
+        src = q.a2 if q.op == "=" or q.op == "+" and nul(q.a1) else q.a1 if q.op in ("+", "-") and nul(q.a2) else None
+        if src is None or x not in self._XLOW16 or src.kind not in (OperandKind.TEMP, OperandKind.LOCAL) \
+                or q.re.raw in self._temp_override or q.re.raw in self._spill_off or src.raw in self._spill_off \
+                or q.re.raw in self.__dict__.get("_desaccord", ()) or self._ptr_reg.get(src.raw) != x \
+                or self._coupe("V2_NO_COPIE_ABSORBEE"):
+            return
+        entiers = {4: 2, 5: 2, 6: 2, 7: 2, 8: 4, 9: 4}
+        if not self._coupe("V2_NO_COPIE_ABSORBEE_OCTET"):
+            entiers.update({2: 1, 3: 1})
+        tb, ta = entiers.get(self._op_type(q.re)), entiers.get(self._op_type(src))
+        mx = self._X_OF.get(self._banque_r16(self.alloc.mapping.get(q.re.raw) or ""))
+        ecr = self.__dict__.get("_x_dest_ecrit", {})
+        if tb is None or ta is None or ta < tb or mx is None or mx == x \
+                or ecr.get(x, 0) > tick_avant or ecr.get(mx, 0) > tick_avant:
+            return
+        ra = self.reg(src)
+        sx = self._X_OF.get(self._banque_r16(ra or ""))
+        if sx == mx:
+            return
+        fin = self.__dict__.get("_tick_fin_def", {}).get(src.raw)
+        perime = sx is not None and fin is not None and ecr.get(sx, 0) > fin \
+            and not self._coupe("V2_NO_COPIE_ABSORBEE_FRAICHE")
+        if sx == x or self._x_prouve(src) == x or perime:
+            self.__dict__.setdefault("_desaccord", set()).add(q.re.raw)
+        elif sx is not None and self._loaded_base.get(x) != src.raw:
+            self._emit(f"ld{TAB}{mx},{sx}" if tb == 4 else f"ld{TAB}{self._XLOW16[mx]},{self._XLOW16[sx]}")
+
+    def _vider_apres_quad(self, it) -> bool:
+        _ps = getattr(self, "_pending_post_store", None)
+        if _ps is not None:
+            self._pending_post_store = None
+            _off, _reg = _ps
+            _ext = getattr(self, "_pending_post_ext", None)
+            self._pending_post_ext = None
+            if _ext and _reg in self._X_OF:
+                _reg = self._X_OF[_reg]
+                self._emit(f"{_ext}{TAB}{_reg}")
+            self._emit(f"ld{TAB}(XSP+0x{_off:x}),{_reg}")
+        _pa = getattr(self, "_pop_apres", {}).pop(id(it), None)
+        if _pa is not None and not self._coupe("V2_NO_DEUX_BASES_SAUVEES"):
+            _chs = {id(c): c for c in getattr(self, "_indexed_chain", {}).values()
+                    if c and c.get("dq_id") == id(it) and c.get("_pousse") and c.get("sauve_base")}
+            if len(_chs) > 1:
+                _L = sorted(_chs.values(), key=lambda c: -c["_prof"])
+                if _L[0]["_prof"] != self._arg_depth or any(a["_prof"] - b["_prof"] != 4 for a, b in zip(_L, _L[1:])):
+                    raise SelectError(f"deux bases indexées sauvées, pile intercalée : {it!r}")
+                _res = self._banc_x(self._temp_override.get(it.re.raw) or self._ptr_reg.get(it.re.raw) or self.reg(it.re) or "") \
+                    if isinstance(it, Quad) and it.re is not None and it.re.kind == OperandKind.TEMP \
+                    and it.re.raw not in self._spill_off else None
+                for _c in _L:
+                    self._emit(f"lda{TAB}XSP,XSP+0x4" if _c["sauve_base"] == _res else f"pop{TAB}{_c['sauve_base']}")
+                    self._arg_depth -= 4
+                return _ps is not None
+        if _pa is not None and isinstance(it, Quad) and it.re is not None and it.re.kind == OperandKind.TEMP \
+                and it.re.raw not in self._spill_off \
+                and self._banc_x(self._temp_override.get(it.re.raw) or self._ptr_reg.get(it.re.raw) or self.reg(it.re) or "") == _pa \
+                and any(l.startswith("\tld\t") and self._banc_x(l.split("\t")[2].split(",")[0]) == _pa for l in self.out[-3:]) \
+                and not self._coupe("V2_NO_ABRI_SUR_RESULTAT"):
+            self._emit(f"lda{TAB}XSP,XSP+0x4")
+            self._arg_depth -= 4
+            return _ps is not None
+        if _pa is not None:
+            _ch = next((c for c in getattr(self, "_indexed_chain", {}).values()
+                        if c and c.get("dq_id") == id(it) and c.get("_pousse")), None)
+            _au_dessus = self._arg_depth - _ch["_prof"] if _ch is not None else 0
+            _tn, _pos = self._x_tenu.get(_pa), self._pos_of_item.get(id(it))
+            if _tn is not None and _ch is not None and _au_dessus == 0 and _pos is not None \
+                    and self._x_ecrit.get(_pa, 0) == _tn[1] and _tn[1] > _ch.get("_tick", 0) \
+                    and self.fl.intervals.get(_tn[0]) is not None \
+                    and self.fl.intervals[_tn[0]].start > (self.fl.intervals[_ch["tptr"]].start
+                                                           if _ch.get("tptr") in self.fl.intervals else _pos) \
+                    and self.fl.intervals[_tn[0]].end > _pos and not self._coupe("V2_NO_ABRI_SUR_NAISSANCE"):
+                self._emit(f"lda{TAB}XSP,XSP+0x4")
+                self._arg_depth -= 4
+                return _ps is not None
+            if _au_dessus > 0 and getattr(self, "_precopie_en_pile", None) is not None \
+                    and not self._coupe("V2_NO_ABRIS_CROISES"):
+                self._emit(f"ld{TAB}{_pa},(XSP+0x{_au_dessus:x})")
+                self._pile_morte = getattr(self, "_pile_morte", 0) + 4
+            else:
+                self._emit(f"pop{TAB}{_pa}")
+                self._arg_depth -= 4
+        return _ps is not None
+
+    def _entier_demenage(self, t: str, x: str) -> None:
+        m = self.alloc.mapping.get(t)
+        _ent = t[1:].isdigit() and (
+            t[:1] == "T" and self.fn.temps.get(int(t[1:])) in (8, 9)
+            or t[:1] == "I" and self._resolve_type(self._local_type.get(int(t[1:]))) in (8, 9)
+            and not self._coupe("V2_NO_DEMENAGE_LOCALE"))
+        if m is not None and self._banc_x(m) != x and _ent and t not in self._temp_override \
+                and not self._coupe("V2_NO_DESACCORD_DERNIER") and not self._coupe("V2_NO_DESACCORD_BANC"):
+            self.__dict__.setdefault("_desaccord", set()).add(t)
 
     def _abriter_tenu_avant(self, q) -> None:
         if q.re is None or q.re.kind != OperandKind.TEMP \
@@ -2108,6 +2337,11 @@ class InstrSelector:
                 or self._coupe("V2_NO_ABRI_RESULTAT_U32"):
             return
         x = self._ptr_reg.get(q.re.raw)
+        _par_alloc = x is None and not self._coupe("V2_NO_ABRI_RESULTAT_ALLOC")
+        if _par_alloc:
+            x = self._X_OF.get(self._banque_r16(self.alloc.mapping.get(q.re.raw) or ""))
+            if x is None or id(q) in self._scaled_skip or id(q) in self._const_scaled_skip:
+                return
         tenu = self._x_tenu.get(x) if x else None
         pos = self._pos_of_item.get(id(q))
         if tenu is None or pos is None:
@@ -2115,11 +2349,40 @@ class InstrSelector:
         t, tick = tenu
         lies = {o.raw for o in (q.a1, q.a2, q.re) if o is not None}
         if lies & {t} or "*" + t in lies or self._ptr_reg.get(t) != x \
-                or self._x_ecrit.get(x, 0) != tick:
+                or (self._x_ecrit.get(x, 0) != tick if self._coupe("V2_NO_TENU_LECTURE_SEULE")
+                    else self.__dict__.get("_x_ecrit_alu", {}).get(x, 0) > tick):
             return
         iv = self.fl.intervals.get(t)
         if iv is None or iv.end <= pos:
             return
+        if self._mort_avant_relecture(t, q) and not self._coupe("V2_NO_ABRI_VALEUR_MORTE"):
+            return
+        def _ailleurs():
+            ivr = self.fl.intervals.get(q.re.raw)
+            return next((xn for xn in ("XDE", "XHL", "XBC", "XIX", "XIY", "XIZ")
+                         if xn != x and ivr is not None and not (ivr.crosses_call and xn in ("XDE", "XHL", "XBC"))
+                         and (xn[1] != "I" or self._ixyz_libre(self._XLOW16[xn]))
+                         and self._banc_libre_sur(xn, pos - 1, ivr.end, {q.re.raw})
+                         and not self._chaine_vivante_dans(xn, q)), None)
+        if not _par_alloc and not self._coupe("V2_NO_DEMENAGE_UN_BRAS") and not self._demenage_sur(pos, iv):
+            _autre = _ailleurs()
+            if _autre is None:
+                raise SelectError(f"résultat dans un banc vivant sur deux chemins : {q!r}")
+            self._ptr_reg[q.re.raw] = _autre
+            return
+        _md = self._temp_multi_def(q.re.raw)
+        if _par_alloc and not self._coupe("V2_NO_ABRI_ALLOC_UN_BRAS") and not self._demenage_sur(pos, iv) \
+                and not (_md and self._coupe("V2_NO_ABRI_ALLOC_UN_BRAS_MULTI")):
+            _ivr = self.fl.intervals.get(q.re.raw)
+            _ne_ici = not _md or _ivr is not None and _ivr.start >= pos
+            _autre, _m = _ailleurs() if _ne_ici else None, self.alloc.mapping.get(q.re.raw) or ""
+            if _md and (_autre is None or q.re.raw in self._temp_override):
+                raise SelectError(f"résultat à plusieurs définitions dans un banc vivant sur deux chemins : {q!r}")
+            if _autre is not None and q.re.raw not in self._temp_override:
+                _lo = self._XLOW16[_autre]
+                self._temp_override[q.re.raw] = _autre if _m in self._XLOW16 else _lo if _m in self._XLOW16.values() \
+                    else _lo[1] if _lo[0] != "I" else _lo + "L"
+                return
         if q.op == "=" and q.a2 is not None \
                 and q.a2.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
                 and not self._coupe("V2_NO_TENU_TOUT_QUAD"):
@@ -2148,6 +2411,7 @@ class InstrSelector:
                 continue
             if lo in ("IX", "IY", "IZ") and not self.fn.is_interrupt \
                     and lo not in self.alloc.callee_saved_used \
+                    and not (_par_alloc and not iv.crosses_call and self._ixyz_libre(lo)) \
                     and not self._coupe("V2_NO_ABRI_SAUVE"):
                 continue
             if not self._coupe("V2_NO_ABRI_TENU_HABITE"):
@@ -2169,6 +2433,7 @@ class InstrSelector:
             if not occupe:
                 self._emit(f"ld{TAB}{xn},{x}")
                 self._ptr_reg[t] = xn
+                self._entier_demenage(t, xn)
                 self._x_tenu.pop(x, None)
                 self._x_tenu[xn] = (t, self._x_ecrit.get(xn, 0))
                 if not self._coupe("V2_NO_ABRI_TIENT"):
@@ -2176,7 +2441,199 @@ class InstrSelector:
                 elif self._loaded_base.get(xn) is not None:
                     self._loaded_base[xn] = None
                 return
+        if _par_alloc:
+            if self._refaire_a_l_usage(t, q) or self._coupe("V2_NO_RESULTAT_AILLEURS"):
+                return
+            _autre, _m = None if "k" in _SANS_REGLES.get(self.fn.name, ()) else _ailleurs(), self.alloc.mapping.get(q.re.raw) or ""
+            if _autre is not None and q.re.raw not in self._temp_override and not self._temp_multi_def(q.re.raw):
+                _lo = self._XLOW16[_autre]
+                self._temp_override[q.re.raw] = _autre if _m in self._XLOW16 else _lo if _m in self._XLOW16.values() \
+                    else _lo[1] if _lo[0] != "I" else _lo + "L"
+            elif _autre is None and t not in self._spill_off and not self._coupe("V2_NO_REFUS_SANS_ABRI"):
+                self._sans_abri = (t, x)
+            return
+        _dt = self._def_by_temp.get(t)
+        _bt = {self._loaded_base.get(x)} | ({_dt.a1.raw} if _dt is not None and _dt.a1 is not None else set())
+        if not self._coupe("V2_NO_TENU_SANS_ABRI") and not (q.a1 is not None and q.a1.raw in _bt):
+            _autre = _ailleurs()
+            if _autre is not None:
+                self._ptr_reg[q.re.raw] = _autre
         self._renvoyer_chaine(q, x, pos)
+        if self._ptr_reg.get(q.re.raw) == x and not (q.a1 is not None and q.a1.raw in _bt) and t not in self._spill_off and not self._coupe("V2_NO_REFUS_SANS_ABRI"):
+            self._sans_abri = (t, x)
+
+    def _verifier_sans_abri(self, q, tick_avant: int, n: int) -> None:
+        t, x = self._sans_abri
+        if self._ptr_reg.get(t) == x and not self._en_pile(t) and self.__dict__.get("_x_dest_ecrit", {}).get(x, 0) > tick_avant \
+                and f"\tpush\t{x}" not in self.out[n:] and not self._rendre_a_l_alloc(t, x):
+            raise SelectError(f"aucun abri pour {t} ({x}), écrasé par {q!r}")
+
+    def _en_pile(self, t: str) -> bool:
+        pp = self.__dict__.get("_precopie_en_pile")
+        return pp is not None and pp[0] == t and not self._coupe("V2_NO_FILET_EN_PILE")
+
+    def _tenus_en_vie(self, q) -> list:
+        pos = self._pos_of_item.get(id(q))
+        if pos is None or self._coupe("V2_NO_FILET_TENUS") or self._coupe("V2_NO_PTR_REG_PERIME"):
+            return []
+        lies = {o.raw.lstrip("*") for o in (q.a1, q.a2, q.re) if o is not None}
+        alu, r = self.__dict__.get("_x_ecrit_alu", {}), []
+        d = {} if self._coupe("V2_NO_FILET_ENTRE_BLOCS") else self.__dict__.setdefault("_tenus_def", {})
+        for t in [t for t in d if (iv := self.fl.intervals.get(t)) is None or iv.end < pos]:
+            del d[t]
+        vus = {t for t, _ in self._x_tenu.values()}
+        for x, (t, tick) in [*self._x_tenu.items(), *((x, (t, k)) for t, (x, k) in d.items() if t not in vus)]:
+            iv = self.fl.intervals.get(t)
+            if t in lies or self._ptr_reg.get(t) != x or alu.get(x, 0) > tick or iv is None or iv.end <= pos \
+                    or iv.start > pos and not self._coupe("V2_NO_FILET_DEBUT") or self._en_pile(t) \
+                    or t in self._temp_override or t in self._spill_off and (
+                        t not in self.__dict__.get("_cases_ecrites", ()) or self._coupe("V2_NO_FILET_CASE")):
+                continue
+            r.append((t, x))
+        return r
+
+    def _ligne_ecrit(self, l: str, x: str) -> bool:
+        m = re.match(r"\t(\w+)\t([^;]*)", l)
+        if m is None or m[1] in self._MNEM_SANS_ECRITURE:
+            return False
+        ops = [o.strip() for o in m[2].split(",")]
+        if self._test_a_zero(m[1], ops):
+            return False
+        d = ops[1] if len(ops) == 2 and m[1] in self._MNEM_DEST2 else ops[0]
+        return not d.startswith("(") and self._banc_x(d) == x
+
+    @staticmethod
+    def _test_a_zero(mn: str, ops: list) -> bool:
+        return mn in ("or", "and") and len(ops) == 2 and ops[0] == ops[1] and not ops[0].startswith("(")
+
+    def _seulement_testes(self, x: str, n: int) -> bool:
+        vu = False
+        for l in self.out[n:]:
+            m = re.match(r"\t(\w+)\t?([^;]*)", l)
+            if m is None:
+                continue
+            ops = [o.strip() for o in m[2].split(",")]
+            if self._test_a_zero(m[1], ops):
+                vu = vu or self._banc_x(ops[0]) == x
+            elif m[1].startswith(("cal", "ldi", "ldd", "cpi", "cpd", "ex", "pop", "link", "unlk", "djnz", "minc", "mdec")) \
+                    or m[1] == "swi" or self._ligne_ecrit(l, x):
+                return False
+        return vu
+
+    def _ecrit_en_entier(self, x: str, n: int) -> bool:
+        for l in reversed(self.out[n:]):
+            m = re.match(r"\t(\w+)\t([^;]*)", l)
+            if m is None or m[1] in self._MNEM_SANS_ECRITURE:
+                continue
+            ops = [o.strip() for o in m[2].split(",")]
+            d = ops[1] if len(ops) == 2 and m[1] in self._MNEM_DEST2 else ops[0]
+            if not d.startswith("(") and self._banc_x(d) == x:
+                return d == x
+        return True
+
+    def _aussi_chez_alloc(self, t: str, x: str) -> bool:
+        mx = self._X_OF.get(self._banque_r16(self.alloc.mapping.get(t) or ""))
+        d, f = (self.__dict__.get(k, {}).get(t) for k in ("_tick_def", "_tick_fin_def"))
+        return mx is not None and mx != x and d is not None and f is not None \
+            and d < self.__dict__.get("_x_dest_ecrit", {}).get(mx, 0) <= f and t not in self.__dict__.get("_desaccord", ())
+
+    def _rendre_a_l_alloc(self, t: str, x: str) -> bool:
+        if not self._aussi_chez_alloc(t, x):
+            return False
+        self.__dict__.setdefault("_rendus_alloc", OrderedSet()).add(t)
+        self._ptr_reg.pop(t, None)
+        if self._loaded_base.get(x) == t:
+            self._loaded_base[x] = None
+        return True
+
+    def _verifier_tenus(self, q, avant: list, tick_avant: int, n: int) -> None:
+        ecr = self.__dict__.get("_x_dest_ecrit", {})
+        for t, x in avant:
+            if ecr.get(x, 0) <= tick_avant or self._ptr_reg.get(t) != x or f"\tpush\t{x}" in self.out[n:] \
+                    or f"\tpush\t{self._XLOW16[x]}" in self.out[n:] or t in self._temp_override \
+                    or self._loaded_base.get(x) == t and self._ecrit_en_entier(x, n):
+                continue
+            _dt = self._def_by_temp.get(t)
+            if _dt is not None and _dt.a1 is not None and _dt.a1.raw in (
+                    q.a1.raw if q.a1 is not None else None, self._loaded_base.get(x)):
+                continue
+            if self._mort_avant_relecture(t, q) or self._rendre_a_l_alloc(t, x):
+                continue
+            if t in self._spill_off:
+                self._ptr_reg.pop(t, None)
+                if self._loaded_base.get(x) == t:
+                    self._loaded_base[x] = None
+                continue
+            raise SelectError(f"filet : {t} ({x}) écrasé par {q!r}")
+
+    def _verifier_loges(self, q, tick_avant: int, n: int) -> None:
+        loges = dict(self.alloc.promoted_params)
+        loges.update((getattr(self, a), r) for a, r in (("_c_param", "C"), ("_e_param", "E")) if getattr(self, a, None))
+        if not self._coupe("V2_NO_FILET_LOCALES"):
+            _ag = () if self._coupe("V2_NO_FILET_SANS_AGREGAT") else {
+                f"I{i}" for i in self._frame_off if self._est_agregat(self._local_type.get(i))}
+            loges.update((v, r) for v, r in self.alloc.mapping.items() if v[:1] == "I" and r and v not in _ag)
+        if "_rendus_alloc" in self.__dict__ and not self._coupe("V2_NO_FILET_RENDUS"):
+            loges.update((v, self.alloc.mapping[v]) for v in self._rendus_alloc if self.alloc.mapping.get(v) and self._ptr_reg.get(v) is None)
+        pos = self._pos_of_item.get(id(q))
+        if not loges or pos is None or self._coupe("V2_NO_FILET_PROMUS") or self._coupe("V2_NO_PTR_REG_PERIME"):
+            return
+        ecr = self.__dict__.get("_x_dest_ecrit", {})
+        alu = self.__dict__.get("_x_ecrit_alu", {})
+        for p, r in loges.items():
+            x = self._X_OF.get(self._banque_r16(r) or "")
+            if x is None or ecr.get(x, 0) <= tick_avant or alu.get(x, 0) <= tick_avant:
+                continue
+            iv = self.fl.intervals.get(p)
+            if iv is None or not iv.start - (p[:1] == "P") < pos < iv.end or p in self._temp_override or p in self._spill_off \
+                    or self._en_pile(p) or self._ptr_reg.get(p) not in (None, x) \
+                    or any(o is not None and o.raw == p for o in (q.re, q.a1 if q.op in self._OPS_ECRIT_A1 else None)):
+                continue
+            if any(l in (f"\tpush\t{x}", f"\tpush\t{self._XLOW16[x]}") for l in self.out[n:]):
+                continue
+            if x[1] == "I" and not any(self._ligne_ecrit(l, x) for l in self.out[n:]):
+                continue
+            if self._seulement_testes(x, n):
+                continue
+            if self._vivant_apres(q, p) is not True:
+                continue
+            raise SelectError(f"filet : {p} ({r}) écrasé par {q!r}")
+
+    def _verifier_locales_chaine(self, q, tick_avant: int, n: int) -> None:
+        if self._coupe("V2_NO_FILET_LOCALES_CHAINE") or self._coupe("V2_NO_FILET_PROMUS") or self._coupe("V2_NO_PTR_REG_PERIME"):
+            return
+        ecr = self.__dict__.get("_x_dest_ecrit", {})
+        tenues = self.__dict__.setdefault("_locales_chaine", {})
+        defs = {o.raw for o in self._definis_par(q)}
+        emp = self.__dict__.setdefault("_locales_empilees", {})
+        for v, x in list(tenues.items()):
+            prof, intact = emp.get(x, 0), True
+            for l in self.out[n:]:
+                if l in (f"\tpush\t{x}", f"\tpush\t{self._XLOW16[x]}"):
+                    prof += 1
+                elif l in (f"\tpop\t{x}", f"\tpop\t{self._XLOW16[x]}"):
+                    prof = max(0, prof - 1)
+                elif prof == 0 and self._ligne_ecrit(l, x):
+                    intact = False
+            emp[x] = prof
+            if v in defs or ecr.get(x, 0) <= tick_avant or intact:
+                continue
+            if self._ptr_reg.get(v) != x or v in self._temp_override or v in self._spill_off or self._en_pile(v) \
+                    or x[1] == "I" and not any(self._ligne_ecrit(l, x) for l in self.out[n:]) \
+                    or self._loaded_base.get(x) == v and self._ecrit_en_entier(x, n) \
+                    or self._seulement_testes(x, n):
+                continue
+            if self._vivant_apres(q, v) is not True:
+                continue
+            raise SelectError(f"filet : {v} (chaîne {x}) écrasée par {q!r}")
+        for v in defs:
+            x = self._ptr_reg.get(v)
+            if v[:1] == "I" and x in self._XLOW16 and ecr.get(x, 0) > tick_avant \
+                    and self._X_OF.get(self._banque_r16(self.alloc.mapping.get(v) or "") or "") != x \
+                    and self._type_size(self._op_type(q.a1)) == 4:
+                tenues[v] = x
+            else:
+                tenues.pop(v, None)
 
     def _renvoyer_chaine(self, q, x: str, pos: int) -> None:
         r0 = self.alloc.mapping.get(q.re.raw)
@@ -2243,11 +2700,60 @@ class InstrSelector:
             if self._loaded_base.get(x) == t:
                 self._loaded_base[x] = None
 
+    def _masque_haut_sale(self, xr: str) -> bool:
+        lo, vu = self._XLOWS[xr], False
+        for l in reversed(self.out):
+            t = l.split(";")[0].strip()
+            if not t:
+                continue
+            if t.endswith(":"):
+                return vu
+            p = t.split(TAB)
+            op, a = p[0], (p[1].strip() if len(p) > 1 else "")
+            if op in ("cal", "calr", "call", "swi", "ret", "reti", "ldir", "ldirw", "lddr", "lddrw", "ex"):
+                return vu
+            ops = [o.strip() for o in a.split(",")]
+            d = ops[1] if op in ("sll", "sla", "srl", "sra", "rl", "rr", "rlc", "rrc", "inc", "dec", "set", "res",
+                                 "chg", "scc") and len(ops) > 1 else ops[0]
+            if op in ("j", "jr", "jp", "djnz"):
+                if len(ops) == 1:
+                    return vu
+                continue
+            if op in ("cp", "cpw", "push", "pushw", "bit", "ldw", "ldb") or d.startswith("("):
+                continue
+            if not vu:
+                if d == lo:
+                    if any(l is m for m in self._masques_bas) and op in ("and", "or", "xor"):
+                        vu = True
+                    elif op not in ("add", "sll", "sla", "inc"):
+                        return False
+                elif op == "ld" and d == xr and ops[-1] in self._XLOWS \
+                        and not self._coupe("V2_NO_MASQUE_HAUT_SALE_COPIE"):
+                    xr, lo = ops[-1], self._XLOWS[ops[-1]]
+                elif d == xr or d in (self._BYTE_REG.get(lo), "Q" + lo):
+                    return False
+                continue
+            if d == xr:
+                v = ops[-1]
+                if op == "extz":
+                    return False
+                if op in ("ld", "and") and v.startswith("0x"):
+                    return int(v, 16) > 0xFFFF
+                if op == "ld" and v in self._XLOWS:
+                    xr, lo = v, self._XLOWS[v]
+                    continue
+                return True
+            if d.startswith("Q") and lo in d or d.startswith("Q") and d[1:] in (lo[0], lo[1]):
+                return True
+        return vu
+
     def _emit(self, instr: str, comment: str = "") -> None:
         if "None" in (re.sub(r'"[^"]*"', '""', instr)
                       if '"' in instr and not self._coupe("V2_NO_NONE_HORS_CHAINE")
                       else instr):
             raise SelectError(f"opérande None (RA incomplète): {instr!r}")
+        if "(0x-" in instr:
+            instr = re.sub(r"\(0x-([0-9a-f]+)\)", lambda m: f"(0x{-int(m.group(1), 16) & 0xFFFFFF:x})", instr)
         _p = instr.split(TAB)
         if len(_p) == 2 and _p[0] in ("sla", "sll", "sra", "srl", "rl", "rr", "rlc", "rrc") \
                 and _p[1].startswith("0x") and "," in _p[1] \
@@ -2261,11 +2767,21 @@ class InstrSelector:
                 self._emit(f"{_p[0]}{TAB}0x0,{_cible}", comment)
                 self._emit(f"{_p[0]}{TAB}0x{_k - 16:x},{_cible}")
                 return
+        if _p[0] in ("add", "sub", "sll", "sla") and len(_p) == 2 and getattr(self, "_masques_bas", None) \
+                and not self._coupe("V2_NO_MASQUE_HAUT_SALE"):
+            for _x in dict.fromkeys(_p[1].split(",")):
+                if _x in self._XLOWS and self._masque_haut_sale(_x):
+                    self._emit(f"extz{TAB}{_x}")
         _txt = f"{TAB}{instr}{TAB};{TAB}{comment}" if comment else f"{TAB}{instr}"
         if getattr(self, "_ligne_c", 0):
             _txt = _LigneC(_txt)
             _txt.ligne_c = self._ligne_c
         self.out.append(_txt)
+        if _p[0] == "and" and len(_p) == 2 and _p[1][2:5] == ",0x" and _p[1][:2] in ("WA", "BC", "DE", "HL") \
+                and not self._coupe("V2_NO_MASQUE_MOT_NOTE"):
+            if not hasattr(self, "_masques_bas"):
+                self._masques_bas = []
+            self._masques_bas.append(self.out[-1])
         self._last_was_ret = instr.split(TAB)[0] == "ret"
         self._invalider_base_ecrite(instr)
         if not self._coupe("V2_NO_PTR_REG_PERIME"):
@@ -2750,6 +3266,28 @@ class InstrSelector:
             t = self._deref_type(op)
         return t in _SIGNED_TYPES
 
+    def _signe_etroit(self, op) -> bool:
+        type_ = self._signed_op(op)
+        if op is None or op.kind != OperandKind.TEMP or (self._type_size(self._op_type(op)) or 2) != 4 or self._coupe("V2_NO_SIGNE_SOURCE_ETROITE"):
+            return type_
+        signes = set()
+        for b in self.cfg.blocks:
+            for it in b.items:
+                if getattr(it, "re", None) is not None and it.re.kind == OperandKind.TEMP and it.re.raw == op.raw \
+                        and getattr(it, "op", None) != "=":
+                    return type_
+                if getattr(it, "result", None) is not None and it.result.raw == op.raw:
+                    return type_
+                if getattr(it, "op", None) != "=" or it.a1 is None or it.a1.raw != op.raw:
+                    continue
+                s = it.a2
+                n = None if s is None else (self._deref_value_size(s) if s.kind == OperandKind.DEREF
+                                            else self._type_size(self._op_type(s)))
+                if n not in (1, 2):
+                    return type_
+                signes.add(self._signed_op(s))
+        return signes.pop() if len(signes) == 1 else type_
+
     def _deref_type(self, op: Operand) -> int | None:
         if op.kind == OperandKind.DEREF and op.base is not None:
             t = self._op_type(op.base)
@@ -2759,7 +3297,55 @@ class InstrSelector:
             return self._resolve_type(pointee)
         return self._op_type(op)
 
+    def _cmp_long_hors_plage(self):
+        if _genv("V2_NO_CMP_LONG_HORS_PLAGE"):
+            return
+        plage = {2: (-128, 127), 3: (0, 255), 4: (-32768, 32767), 5: (0, 65535), 6: (-32768, 32767), 7: (0, 65535)}
+        inverse = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+        body = self.fn.body
+        types = {(OperandKind.PARAM, i + 1): p.type_ for i, p in enumerate(self.fn.params)}
+        types.update({(OperandKind.TEMP, i): t for i, t in dict(self.fn.temps).items()})
+        types.update({(OperandKind.LOCAL, l.index): l.type_ for l in self.fn.locals})
+        for k, q in enumerate(body):
+            if not isinstance(q, Quad) or q.op not in inverse or q.a1 is None or q.a2 is None:
+                continue
+            for x, c, op in ((q.a1, q.a2, q.op), (q.a2, q.a1, inverse[q.op])):
+                if c.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW) and isinstance(c.index, int) \
+                        and 255 < c.index <= 0xFFFF and not _genv("V2_NO_CMP_OCTET_HORS_PLAGE"):
+                    tx = types.get((x.kind, x.index))
+                    if x.kind == OperandKind.DEREF and x.base is not None:
+                        tx = types.get((x.base.kind, x.base.index))
+                        tx = self.mod.ptr_types.get(tx, tx - 16 if tx is not None and 17 <= tx <= 25 else None)
+                    tx = self._resolve_type(tx) if tx is not None else None
+                    if tx == 3 and x.kind in (OperandKind.DEREF, OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM):
+                        body[k] = Quad("<=" if op in ("<", "<=", "!=") else "<", x, x, q.re, q.line)
+                        break
+                if c.kind not in (OperandKind.IMM_L, OperandKind.IMM_LU) or not isinstance(c.index, int) \
+                        or x.kind not in (OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM):
+                    continue
+                t = self._resolve_type(types.get((x.kind, x.index)))
+                if t not in plage:
+                    continue
+                lo, hi = plage[t]
+                if c.kind == OperandKind.IMM_L:
+                    v = c.index & 0xFFFFFFFF
+                    v = v - (1 << 32) if v >= (1 << 31) else v
+                else:
+                    if lo < 0:
+                        continue
+                    v = c.index & 0xFFFFFFFF
+                if lo <= v <= hi:
+                    continue
+                vrai = {"<": v > hi, "<=": v > hi, ">": v < lo, ">=": v < lo, "==": False, "!=": True}[op]
+                body[k] = Quad("<=" if vrai else "<", x, x, q.re, q.line)
+                break
+
     def _cmp_signed(self, q: Quad) -> bool:
+        for _b, _k in ((q.a1, q.a2), (q.a2, q.a1)):
+            if _b is not None and _k is not None and self._op_type(_b) == 16 \
+                    and _k.kind in (OperandKind.IMM_RAW, OperandKind.IMM_L) \
+                    and isinstance(_k.index, int) and _k.index < 0 and not _genv("V2_NO_CMP_BOOLEEN_SIGNE"):
+                return True
         return (self._deref_type(q.a1) in _SIGNED_TYPES
                 or self._deref_type(q.a2) in _SIGNED_TYPES)
 
@@ -2815,6 +3401,8 @@ class InstrSelector:
         _store_imm: set = set()
         _store_val: set = set()
         feeders: dict[str, list[str]] = {}
+        _arith16 = {q.re.raw for q in quads if q.op in ("+", "-", "*", "<<", "|", "&", "^")
+                    and q.re is not None and q.re.kind == OperandKind.TEMP}
         for bb in self.cfg.blocks:
             for it in bb.items:
                 if isinstance(it, CallArg) and it.arg.kind == OperandKind.DEREF \
@@ -2844,7 +3432,10 @@ class InstrSelector:
                             and it.a2.base.kind == OperandKind.TEMP:
                         load_bases.add(it.a2.base.raw)
                     if it.a1.kind == OperandKind.TEMP \
-                            and it.a2.kind == OperandKind.TEMP:
+                            and it.a2.kind == OperandKind.TEMP \
+                            and not (it.a2.raw in _arith16 and not self._coupe("V2_NO_CAST_PTR_ARITH_16")
+                                     and self._type_size(self._op_type(it.a2)) == 2
+                                     and self._type_size(self._op_type(it.a1)) == 4):
                         feeders.setdefault(it.a1.raw, []).append(it.a2.raw)
                 elif it.op in ("&=", "|=", "^=", "+=", "-=") \
                         and it.a1.kind == OperandKind.DEREF and it.a1.base \
@@ -3164,6 +3755,7 @@ class InstrSelector:
                         if o.kind == OperandKind.LOCAL \
                                 and self._type_size(self._op_type(o)) == 4:
                             ptr_local_in_add.add(o.raw)
+        _poids: dict = {}
         if not _genv("V2_NO_PROMO_PAR_POIDS") and len(ptr_local_in_add) >= 6:
             _prof = [0] * len(self.cfg.blocks)
             for _s, _d in self.cfg.back_edges():
@@ -3186,10 +3778,26 @@ class InstrSelector:
             it.a1.raw for bb in self.cfg.blocks for it in bb.items
             if isinstance(it, Quad) and it.op == "ADDR" and it.a1 is not None
             and it.a1.kind == OperandKind.LOCAL}
+        _p_max = max(_poids.values()) if _poids else 0
+        _froides = set()
+        if _p_max >= 8 and not self._coupe("V2_NO_LOCALE_FROIDE_EN_PILE"):
+            _ordre = list(ptr_local_in_add)
+            def _vit_avec(r1, r2):
+                i1, i2 = self.fl.intervals.get(r1), self.fl.intervals.get(r2)
+                return i1 is not None and i2 is not None and i1.start < i2.end and i2.start < i1.end
+            _froides = {r for r in _ordre[5:] if _poids.get(r, 0) * 3 <= _p_max
+                        and sum(1 for o in _ordre if o != r and _vit_avec(r, o)) >= 5}
         for raw in ptr_local_in_add:
             if raw in _adr_prise:
                 self.alloc.mapping.pop(raw, None)
                 continue
+            if raw in _froides:
+                if raw in self.alloc.spilled or raw in self._spill_off:
+                    self.alloc.mapping.pop(raw, None)
+                    continue
+                if getattr(self, "_spill_autorise", False):
+                    self._spiller_vreg(raw)
+                    continue
             _iv = self.fl.intervals.get(raw)
             _pr = (("XIZ", "XIY", "XIX", "XHL", "XBC", "XDE", "XWA")
                    if (_iv is not None and _iv.crosses_call)
@@ -3274,6 +3882,19 @@ class InstrSelector:
                     if not _alt:
                         raise SelectError(f"promotion de {raw} : seul candidat = banc d'un paramètre promu")
                     x = min(_alt, key=lambda xr: (_n(xr), _pr.index(xr) if xr in _pr else 99))
+            _ivn = self.fl.intervals.get(raw)
+            _tmp_dedans = _ivn is not None and x in ("XIX", "XIY", "XIZ") and any(
+                str(v).startswith("T") and self.alloc.mapping.get(v) == self._XLOWS.get(x)
+                and (lambda _iv: _iv is not None and _ivn.start < _iv.start and _iv.end < _ivn.end)(
+                    self.fl.intervals.get(v))
+                for v in chevauchants)
+            if _tmp_dedans and not self._coupe("V2_NO_PROMO_HORS_INDEX_HABITE"):
+                if raw in self.alloc.spilled or raw in self._spill_off:
+                    self.alloc.mapping.pop(raw, None)
+                    continue
+                elif not (getattr(self, "_gc_flag", False)
+                          and not getattr(self, "_spill_idiome", True)):
+                    raise SelectError(f"promotion de {raw} : registre d'index habité par l'allocateur")
             _ivx = self.fl.intervals.get(raw)
             if x in ("XWA", "XBC", "XDE", "XHL") and _ivx is not None \
                     and _ivx.crosses_call and raw not in self._spill_off \
@@ -3281,6 +3902,7 @@ class InstrSelector:
                     and not _genv("V2_NO_TRAVERSANT_NON_SPILLE") \
                     and not _genv("V2_NO_PTR_LOCAL_TRAVERSANT"):
                 self._spiller_vreg(raw)
+            self._annuler_hissage(raw, x)
             self._ptr_reg.setdefault(raw, x)
             self.alloc.mapping[raw] = x
             _ivp = self.fl.intervals.get(raw)
@@ -3296,6 +3918,19 @@ class InstrSelector:
                 self.__dict__.setdefault("_evinces_par", {})[raw] = [
                     (v, r) for v, r in _avant_ev.items()
                     if r and v != raw and self.alloc.mapping.get(v) is None and v in self._spill_off]
+        if not self._coupe("V2_NO_SUIVRE_LOCALE_PROMUE"):
+            _chef = getattr(self.alloc, "coalesce_leader", None) or {}
+            for raw, x in list(self._ptr_reg.items()):
+                if not str(raw).startswith("I") or self.alloc.mapping.get(raw) != x:
+                    continue
+                if not raw[1:].isdigit() or self._resolve_type(self._local_type.get(int(raw[1:]))) not in (8, 9):
+                    continue
+                groupe = {v for v, l in _chef.items() if l == _chef.get(raw, raw)}
+                for m in sorted(groupe):
+                    if m != raw and m.startswith("T") and self.alloc.mapping.get(m) is None \
+                            and m not in self._ptr_reg and m[1:].isdigit() \
+                            and self._type_size(self.fn.temps.get(int(m[1:]))) == 4:
+                        self._suivre_locale_promue(m, x, groupe)
         imm = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW)
         for bb in self.cfg.blocks:
             for it in bb.items:
@@ -3643,6 +4278,21 @@ class InstrSelector:
                     return set()
         return set()
 
+    def _annuler_hissage(self, raw: str, x: str) -> None:
+        if self._coupe("V2_NO_HISSAGE_PROMOTION"):
+            return
+        for attr, xb in (("_a_param", "XWA"), ("_c_param", "XBC"), ("_e_param", "XDE")):
+            p, iv = getattr(self, attr, None), self.fl.intervals.get(raw)
+            if p is None or xb != x or iv is None:
+                continue
+            fin = max((k for k, it in enumerate(i for b in self.cfg.blocks for i in b.items)
+                       if any(o is not None and p in o.raw for o in (getattr(it, n, None) for n in ("a1", "a2", "re", "arg")))),
+                      default=-1)
+            if iv.start <= self._fin_avec_boucles(fin):
+                setattr(self, attr, None)
+                if attr == "_c_param":
+                    self._c_index = False
+
     def _bancs_params_hoistes(self) -> set:
         if _genv("V2_NO_SCRATCH_PARAM_HOISTE"):
             return set()
@@ -3669,6 +4319,9 @@ class InstrSelector:
             for tv, x in self.__dict__.get("_chaines_abritees", {}).items():
                 if self._ptr_reg.get(tv) == x and tv in vivants and x in cibles:
                     return True
+        if q is not None and isinstance(q, Quad) and not self._coupe("V2_NO_SCRATCH_CHAINE_PROUVEE") \
+                and self._chaine_vivante_dans(self._X_OF.get(self._banque_r16(r16) or r16, r16), q):
+            return True
         return any(self.alloc.mapping.get(v) in cibles for v in vivants)
 
     def _scratch_resultat_spille(self, q) -> str:
@@ -3729,6 +4382,20 @@ class InstrSelector:
         pris |= {bk for bk in map(self._banque_r16, list(pris)) if bk}
         return next((r for r in ("BC", "DE", "HL") if r not in pris), None)
 
+    def _bancs_detournes(self, q, pos) -> set:
+        if pos is None or not self._temp_override or self._coupe("V2_NO_HABITE_DETOUR"):
+            return set()
+        lies = {o.raw for o in (getattr(q, "a1", None), getattr(q, "a2", None), getattr(q, "re", None),
+                                getattr(q, "arg", None)) if o is not None}
+        r = set()
+        for v, rr in self._temp_override.items():
+            iv = self.fl.intervals.get(v)
+            if v not in lies and iv is not None and iv.start <= pos <= iv.end:
+                b = self._banque_r16(self._XLOWS.get(rr, rr))
+                if b:
+                    r.add(b)
+        return r
+
     def _safe_scratch(self, evite: tuple = (), q=None,
                       resultat_ok: bool = True) -> str:
         evite = tuple(set(evite) | self._bancs_params_hoistes())
@@ -3750,6 +4417,7 @@ class InstrSelector:
                     iv = self.fl.intervals.get(v)
                     if iv is not None and iv.start <= pos <= iv.end:
                         pris.add(self._XLOWS.get(x, x))
+            pris |= self._bancs_detournes(q, pos)
         if not _genv("V2_NO_SCRATCH_BANC_OCTET"):
             pris |= {b for b in map(self._banque_r16, list(pris)) if b}
         for r in ("WA", "BC", "DE", "HL"):
@@ -3772,10 +4440,29 @@ class InstrSelector:
                     etrangers.add(self._XLOWS.get(x, x))
             for x in self._loaded_base:
                 etrangers.add(self._XLOWS.get(x, x))
+            etrangers |= self._bancs_detournes(q, pos)
             if not _genv("V2_NO_SCRATCH_BANC_OCTET"):
                 etrangers |= {b for b in map(self._banque_r16, list(etrangers)) if b}
             for r in ("WA", "BC", "DE", "HL"):
                 if r not in etrangers:
+                    return r
+        if pos is not None and q is not None and not self._coupe("V2_NO_SCRATCH_OCCUPANT_REEL"):
+            _occ = {self._banque_r16(r) for r in evite} | self._bancs_detournes(q, pos)
+            for v, r in list(self.alloc.mapping.items()) + list(self._ptr_reg.items()):
+                iv = self.fl.intervals.get(v)
+                if r is None or iv is None or not (iv.start <= pos <= iv.end):
+                    continue
+                _x, _xr = self._ptr_reg.get(v), self._X_OF.get(self._banque_r16(r))
+                if _x is not None and self._banque_r16(_x) != self._banque_r16(r) \
+                        and self._loaded_base.get(_xr) != v and (self._x_tenu.get(_xr) or (None,))[0] != v:
+                    continue
+                _occ.add(self._banque_r16(r))
+            for x, v in self._loaded_base.items():
+                iv = self.fl.intervals.get(v)
+                if iv is not None and iv.start <= pos <= iv.end:
+                    _occ.add(self._banque_r16(x))
+            for r in ("WA", "BC", "DE", "HL"):
+                if r not in _occ:
                     return r
         return next((r for r in ("WA", "BC", "DE", "HL") if r not in evite), "WA")
 
@@ -3950,6 +4637,8 @@ class InstrSelector:
         self._arg_depth -= 4
 
     def _coupe(self, var: str) -> bool:
+        if _SANS_REGLES and var in _SANS_REGLES.get(self.fn.name, ()):
+            return True
         v = os.environ.get(var, "")
         return v == "1" or (bool(v) and self.fn.name in v.split(","))
 
@@ -4029,6 +4718,20 @@ class InstrSelector:
                 self._pos_of_item[id(n)] = self._pos_of_item[id(q)]
         return n
 
+    def _loge_vivant(self, x: str, q, sauf=()):
+        pos = self._pos_of_item.get(id(q))
+        if pos is None:
+            return None
+        for t, r in self.alloc.mapping.items():
+            if t[:1] != "T" or t in sauf or not r or self._X_OF.get(self._banque_r16(r) or "") != x:
+                continue
+            iv = self.fl.intervals.get(t)
+            if iv is None or not iv.start < pos < iv.end or t in self._spill_off or t in self._temp_override \
+                    or t in self._ptr_reg or self._vivant_apres(q, t) is not True:
+                continue
+            return t
+        return None
+
     def _vivant_apres(self, q, v: str):
         from liveness import quad_use_def
         q = getattr(self, "_quad_orig", {}).get(id(q), q)
@@ -4083,7 +4786,7 @@ class InstrSelector:
                 if q.re.kind == OperandKind.TEMP:
                     defs.setdefault(q.re.raw, []).append(q)
                 if q.op == "=" and q.a1 is not None and q.a2 is not None \
-                        and q.a1.kind in (OperandKind.TEMP, OperandKind.SYMBOL) \
+                        and (q.a1.kind in (OperandKind.TEMP, OperandKind.SYMBOL) or q.a1.kind == OperandKind.LOCAL and not self._coupe("V2_NO_PRODUIT16_LOCALE")) \
                         and q.a2.kind == OperandKind.TEMP:
                     copies.setdefault(q.a2.raw, []).append(q.a1)
         imm = (OperandKind.IMM_U, OperandKind.IMM_RAW)
@@ -4119,8 +4822,10 @@ class InstrSelector:
                         pile.append(dop.raw)
         if res and not self._coupe("V2_NO_PRODUIT16_PUISSANCE2"):
             q0 = defs.get(raw, [None])[0]
-            for o in (q0.a1, q0.a2):
-                v = self._valeur_constante_simple(o, defs)
+            _cst = [self._valeur_constante_simple(o, defs) for o in (q0.a1, q0.a2)]
+            if None not in _cst and not self._coupe("V2_NO_PRODUIT16_REPLIE"):
+                _cst = []
+            for v in _cst:
                 if v is not None and v > 0 and (v & (v - 1)) == 0:
                     res = False
                     break
@@ -4195,6 +4900,12 @@ class InstrSelector:
                 if len(ls) != 1 or ls[0].op != "=" or ls[0].a1 is None:
                     return False
                 d = ls[0].a1
+                if d.kind in (OperandKind.RETREG, OperandKind.LOCAL) and not self._coupe("V2_NO_PRODUIT_OCTETS_RETOUR"):
+                    return (self._type_size(self._op_type(ls[0].re if d.kind == OperandKind.RETREG else d)) or 0) == 2
+                if d.kind in (OperandKind.SYMBOL, OperandKind.PARAM, OperandKind.DEREF) \
+                        and not self._coupe("V2_NO_PRODUIT_OCTET_DEREF_RANGE"):
+                    return ((self._deref_value_size(d) if d.kind == OperandKind.DEREF
+                             else self._type_size(self._op_type(d))) or 0) == 2
                 return d.kind == OperandKind.TEMP and len(defs.get(d.raw, [])) == 1 \
                     and (self._type_size(self._op_type(d)) or 0) == 2
             for t, qs in defs.items():
@@ -5000,6 +5711,14 @@ class InstrSelector:
             _reste = tuple(r for r in cands if r not in _reserves)
             if _reste:
                 cands = _reste
+        _det = getattr(self, "_temp_override", None)
+        if _det and not self._coupe("V2_NO_LIBRE_VOIT_DETOURNES"):
+            _pris = set()
+            for _w, _r in _det.items():
+                _iw = self.fl.intervals.get(_w)
+                if _r and _w != v and _iw is not None and _iw.start <= iv.end and _iw.end >= iv.start:
+                    _pris.add(self._banque_r16(self._XLOWS.get(_r, _r)))
+            cands = tuple(r for r in cands if r not in _pris)
         _utiles = {r for r in cands if r not in exclus}
         if not _utiles:
             return None
@@ -5522,6 +6241,7 @@ class InstrSelector:
                 "idx_bias": idx_info["bias"],
             }
             if store_var and dq.a2.kind == OperandKind.TEMP \
+                    and (not self._temp_multi_def(dq.a2.raw) or _genv("V2_NO_STORE32_MULTI_DEF")) \
                     and self._type_size(self._op_type(dq.a2)) == 4:
                 val_src = None
                 for q2 in quads:
@@ -5967,6 +6687,8 @@ class InstrSelector:
             self._emit(f"push{TAB}{ch['sauve_base']}")
             self._arg_depth += 4
             ch["_pousse"] = True
+            ch["_prof"] = self._arg_depth
+            ch["_tick"] = self.__dict__.get("_x_dest_ecrit", {}).get(ch["sauve_base"], 0)
         byte_src = self._op_type(src) in (2, 3)
         ext = "exts" if self._signed_op(src) else "extz"
         pre_loaded = ch.get("pre_emit_load", False)
@@ -5997,6 +6719,12 @@ class InstrSelector:
                     if _v is _ancien or _k in self._alias_zero(ch.get("tptr")):
                         self._indexed_addr[_k] = _neuf
                 ch["idx_reg"] = idx_reg = _w
+                if ch.get("sauve_base") == "XWA" and base_xreg != "XWA" and ch.get("_pousse") \
+                        and self.out and self.out[-1] == f"\tpush{TAB}XWA" and not self._coupe("V2_NO_ABRI_INDEX_PERIME"):
+                    self.out.pop()
+                    self._arg_depth -= 4
+                    self._pop_apres.pop(ch.get("dq_id"), None)
+                    ch["sauve_base"], ch["_pousse"] = None, False
                 break
             else:
                 _pos = self._pos_of_item.get(id(q))
@@ -6087,6 +6815,10 @@ class InstrSelector:
             idx_b = self._BYTE_REG[idx_reg]
             _bias = (0 if _genv("V2_NO_IDX_BIAS_HORS_WA")
                      else (ch.get("idx_bias") or 0))
+            if scale > 1 and not _wa_vivant and q is not None and idx_reg != "WA" \
+                    and not self._coupe("V2_NO_INDEX_S_WA_HABITE") \
+                    and self._r16_habite_reel("WA", q):
+                _wa_vivant = True
             if scale > 1 and _wa_vivant:
                 if byte_src:
                     self._load_src_into(idx_b, src)
@@ -6228,7 +6960,13 @@ class InstrSelector:
             and not (_garde_ptr and ch.size == 1
                      and (self._type_size(self._op_type(ch.idx_op)) or 0) >= 4)
             and not (not self._coupe("V2_NO_INDEX_32")
-                     and (self._type_size(self._op_type(ch.idx_op)) or 0) >= 4)]
+                     and (self._type_size(self._op_type(ch.idx_op)) or 0) >= 4)
+            and not (not self._coupe("V2_NO_CHAINE_INDEX_DEREF32")
+                     and ((ch.idx_op.kind == OperandKind.DEREF
+                           and (self._deref_value_size(ch.idx_op) or 0) >= 4)
+                          or (ch.base_param.kind == OperandKind.PARAM
+                              and self._type_size(self._op_type(ch.base_param)) == 4
+                              and not self._is_ptr_type(self._op_type(ch.base_param)))))]
         self._scaled_emit: dict[int, object] = {}
         self._scaled_skip: set[int] = set()
         groupe: set = set()
@@ -6387,6 +7125,35 @@ class InstrSelector:
             return
         for v, r in getattr(self, "_evinces_par", {}).get(loc, ()):
             self._rendre_registre(v, r)
+
+    def _suivre_locale_promue(self, v: str, x: str, groupe: set) -> bool:
+        banc = self._XLOWS.get(x, x)
+        iv = self.fl.intervals.get(v)
+        if iv is None:
+            return False
+        if getattr(iv, "crosses_call", False) and banc != "IZ" and not self._coupe("V2_NO_SUIVRE_TRAVERSE_APPEL"):
+            return False
+
+        def _chev(w):
+            o = self.fl.intervals.get(w)
+            return o is not None and not (o.end < iv.start or o.start > iv.end)
+        for w, rw in self.alloc.mapping.items():
+            if w == v or not rw or w in groupe:
+                continue
+            bw = self._SUB_TO_X.get(rw) or rw
+            if self._XLOWS.get(bw, bw) == banc and _chev(w):
+                return False
+        for w, xw in self._ptr_reg.items():
+            if w != v and w not in groupe and self._XLOWS.get(xw, xw) == banc and _chev(w):
+                return False
+        self.alloc.mapping[v] = x
+        self._spill_off.pop(v, None)
+        self._spills_idiome.discard(v)
+        try:
+            self.alloc.spilled.discard(v)
+        except AttributeError:
+            pass
+        return True
 
     def _rendre_registre(self, v: str, r) -> bool:
         if not r or self.alloc.mapping.get(v) is not None or v not in self._spill_off                 or v in self._ptr_reg or v not in self._spills_idiome:
@@ -6577,6 +7344,10 @@ class InstrSelector:
             and not self._coupe("V2_NO_BASE_XWA_ABRI"))
         if _base_dans_xwa:
             _abri = True
+        _lb0 = self._loaded_base.get("XWA")
+        _xt0 = getattr(self, "_x_tenu", {}).get("XWA")
+        if _xt0 is not None and self._x_ecrit.get("XWA", 0) != _xt0[1]:
+            _xt0 = None
         if _abri or _base_xwa:
             self._emit(f"push{TAB}XWA")
             self._arg_depth += 4
@@ -6595,10 +7366,20 @@ class InstrSelector:
                 self._arg_depth -= 4
                 self._loaded_base.pop("XWA", None)
                 getattr(self, "_x_tenu", {}).pop("XWA", None)
+                if not self._coupe("V2_NO_ABRI_XWA_REND_PREUVE"):
+                    if _lb0 is not None and self._ptr_reg.get(_lb0) == "XWA":
+                        self._loaded_base["XWA"] = _lb0
+                    if _xt0 is not None and self._ptr_reg.get(_xt0[0]) == "XWA":
+                        self._noter_tenu("XWA", _xt0[0])
         pl = ch.ptr_local
+        if pl is not None and pl not in lectures_perimees._MAISON.get(self.fn.name, ()) \
+                and not (self._locale_reecrite(pl) or self._locale_lue_directement(pl, ch)) \
+                and (self._ptr_reg.get(pl) or self.alloc.reg(pl)) != self._scaled_xreg_of.get(id(ch)):
+            self.__dict__.setdefault("_maisons_vides", set()).add(pl)
         if pl is None or _genv("V2_NO_LOCALE_DE_CHAINE") \
                 or not (self._locale_reecrite(pl)
-                        or self._locale_lue_directement(pl, ch)):
+                        or self._locale_lue_directement(pl, ch)
+                        or pl in lectures_perimees._MAISON.get(self.fn.name, ())):
             return
         xr = self._scaled_xreg_of.get(id(ch))
         r = self._ptr_reg.get(pl) or self.alloc.reg(pl)
@@ -6608,6 +7389,20 @@ class InstrSelector:
             if r != xr:
                 self._emit(f"ld{TAB}{r},{xr}")
                 self._loaded_base[r] = pl
+            _t = q.re.raw if q is not None and q.re is not None and q.re.kind == OperandKind.TEMP else None
+            if _t is not None and _t in self._ptr_reg and self._ptr_reg[_t] != r \
+                    and not self._coupe("V2_NO_TEMP_DE_CHAINE_RELU") \
+                    and any(isinstance(z, Quad) and z is not q and id(z) not in ch.skip
+                            and any(o is not None and _t in (o.raw, getattr(o.base, "raw", None)) for o in (z.a1, z.a2))
+                            for bb in self.cfg.blocks for z in bb.items):
+                _it, _ip = self.fl.intervals.get(_t), self.fl.intervals.get(pl)
+                if _it is not None and _ip is not None and _it.end <= _ip.end and not self._locale_reecrite(pl):
+                    self._ptr_reg[_t] = r
+                    self.__dict__.setdefault("_notes_304", {})[r] = (_t, pl)
+                    self._loaded_base[r] = _t
+                elif self._ptr_reg[_t] != xr:
+                    self._emit(f"ld{TAB}{self._ptr_reg[_t]},{xr}")
+                    self._loaded_base[self._ptr_reg[_t]] = _t
         elif r is None and pl in self._spill_off:
             off = self._spill_off[pl] + self._arg_depth
             self._emit(f"ld{TAB}(XSP+0x{off:x}),{xr}")
@@ -6624,6 +7419,11 @@ class InstrSelector:
                 and self._x_prouve(a2) != "XWA" \
                 and not self._coupe("V2_NO_CP32_A2_XWA_PROUVE"):
             x2 = self.reg(a2)
+        elif x2 is not None and self._banque_r16(x2) != "WA" and self.reg(a2) is not None \
+                and self._X_OF.get(self.reg(a2), self.reg(a2)) == "XWA" \
+                and lectures_perimees.ecrit_par_definition(self, "XWA", a2.raw) \
+                and not self._coupe("V2_NO_CP32_A2_ALLOC_XWA"):
+            x2 = "XWA"
         if x2 is None or self._banque_r16(x2) != "WA":
             return False
         if self.reg(a1) is None and (
@@ -6830,6 +7630,11 @@ class InstrSelector:
                                 "XHL" if self._iz_holds_byte else "XBC"))
             _u16_ns = (not idx_signed and not (self._operand_is_byte(idx) or self._is_byte(idx))
                        and not self._coupe("V2_NO_AVANCE_U16_NON_SIGNE"))
+            _bx1 = self._ptr_reg.get(ch.ptr_local) if ch.ptr_local == ch.base_param.raw else None
+            if _bx1 in self._XLOW16 and _bx1 not in (xr1, "XWA") and xr1 != "XWA" \
+                    and self._loaded_base.get(_bx1) == ch.ptr_local and self._loaded_base.get(xr1) != ch.ptr_local \
+                    and not self._coupe("V2_NO_AVANCE_BASE_ABRITEE"):
+                self._emit(f"ld{TAB}{xr1},{_bx1}")
             if xr1 == "XWA" and getattr(self, "_base_xwa_en_pile", False):
                 self._emit(f"{'extz' if _u16_ns else 'exts'}{TAB}XWA")
                 self._emit(f"add{TAB}XWA,(XSP+0x0)")
@@ -6857,6 +7662,17 @@ class InstrSelector:
         xr = getattr(self, "_scaled_xreg_of", {}).get(
             id(ch), getattr(self, "_scaled_xreg",
                             "XHL" if self._iz_holds_byte else "XBC"))
+        _tf = q.re.raw if q is not None and q.re is not None else None
+        _xp = self._ptr_reg.get(_tf)
+        if _xp is not None and _xp != xr and _xp in self._XLOW16 and ch.ptr_local is None \
+                and _tf in tuple(ch.chain_temps) + tuple(ch.field_temps) \
+                and not self._coupe("V2_NO_SCALED_XR_SUIT_CHAINE"):
+            if self._r16_habite(self._XLOW16[_xp], q):
+                for _t in tuple(ch.chain_temps) + tuple(ch.field_temps):
+                    self._ptr_reg[_t] = xr
+            else:
+                xr = _xp
+                self._scaled_xreg_of[id(ch)] = xr
         lo = self._XLOW16.get(xr, "BC")
         use_lda = self._iz_holds_byte
         _mem_base = (self._emit_u32_mem_operand(ch.base_param)
@@ -6897,6 +7713,11 @@ class InstrSelector:
                     if not self._r16_habite(_w, q) and _w not in str(mem):
                         ix = _w
                         break
+                else:
+                    _lx = self._XLOW16.get(xr)
+                    if _lx is not None and _lx != "WA" and _lx not in str(mem) \
+                            and not self._coupe("V2_NO_INDEX_LDA_DEST"):
+                        ix = _lx
             if mem in ("XBC", "XDE", "XHL", "XIX", "XIY", "XIZ") and not self._coupe("V2_NO_LDA_INDEX_WA") \
                     and not self._coupe("V2_NO_LDA_BASE_REG"):
                 ix = "WA"
@@ -6985,6 +7806,8 @@ class InstrSelector:
             if q.op != "+" or q.re is None or q.re.kind != OperandKind.TEMP:
                 continue
             if q.re.raw not in deref_ptrs:
+                continue
+            if self._type_size(self._op_type(q.re)) == 2 and not self._coupe("V2_NO_CAST_PTR_ARITH_16"):
                 continue
             for cst, idxo in ((q.a1, q.a2), (q.a2, q.a1)):
                 if cst.kind not in imm or idxo.kind != OperandKind.TEMP:
@@ -7310,14 +8133,43 @@ class InstrSelector:
                 and iwa is not None and iwa.end > self._cur_pos):
             return r
         nr = "A" if r in self._SUB_TO_X else "WA"
+        if not self._coupe("V2_NO_DETOUR_WA_HABITE"):
+            pris = self._bancs_tenus_pendant(raw, ivd)
+            if "WA" in pris:
+                c = next((c for c in ("DE", "HL", "BC") if c not in pris and c != self._XLOWS.get(xp, xp)), None)
+                if c is None:
+                    raise SelectError(f"détour hors chaîne : aucun registre libre pour {raw}")
+                nr = self._BYTE_REG[c] if r in self._SUB_TO_X else c
         self._temp_override[raw] = nr
         return nr
+
+    def _bancs_tenus_pendant(self, raw: str, ivd) -> set:
+        pris = set(self._bancs_params_hoistes())
+
+        def _vit(v):
+            iv = self.fl.intervals.get(v)
+            return v != raw and iv is not None and iv.start < ivd.end and iv.end > self._cur_pos
+        for v, rr in self.alloc.mapping.items():
+            if v not in self._ptr_reg and v not in self._temp_override and _vit(v):
+                pris.add(self._banque_r16(self._XLOWS.get(rr, rr)))
+        for d in (self._ptr_reg, self._temp_override):
+            for v, rr in d.items():
+                if rr and _vit(v):
+                    pris.add(self._banque_r16(self._XLOWS.get(rr, rr)))
+        for x, t in self._loaded_base.items():
+            if isinstance(t, str) and _vit(t):
+                pris.add(self._banque_r16(self._XLOWS.get(x, x)))
+        return pris
 
     def reg(self, op: Operand) -> str | None:
         if op.kind in (OperandKind.TEMP, OperandKind.LOCAL):
             ov = self._temp_override.get(op.raw)
             if ov is not None:
                 return ov
+            if op.raw in self.__dict__.get("_desaccord", ()) and op.raw in self._ptr_reg:
+                _xp = self._ptr_reg[op.raw]
+                return _xp if op.kind == OperandKind.LOCAL or self.fn.temps.get(op.index) in (8, 9) \
+                    else self._XLOW16.get(_xp, _xp)
             return self.alloc.reg(op.raw)
         if op.kind == OperandKind.PARAM:
             if op.raw == self._a_param:
@@ -7399,6 +8251,9 @@ class InstrSelector:
             return
         if src.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW):
             v = src.index & 0xFFFF
+            if src.kind == OperandKind.IMM_RAW and src.index < 0 and dst_reg in self._XLOWS \
+                    and not self._coupe("V2_NO_IMM_NEGATIF_32"):
+                v = src.index & 0xFFFFFFFF
             cmt = str(src.index) if src.index >= 10 else ""
             self._emit(f"ld{TAB}{dst_reg},0x{v:x}", comment=cmt)
         elif src.kind in (OperandKind.IMM_LU, OperandKind.IMM_L):
@@ -7555,6 +8410,10 @@ class InstrSelector:
                         and self._x_ecrit.get(src_xreg, 0) == _t[1] \
                         and not self._coupe("V2_NO_TENU_FRAIS_PRIME"):
                     _perime = False
+                if _perime and _lb == src.raw and _t is not None and _t[0] == src.raw \
+                        and self.__dict__.get("_x_ecrit_reel", {}).get(src_xreg, 0) <= _t[1] \
+                        and not self._coupe("V2_NO_CHAINE_SEULEMENT_LUE"):
+                    _perime = False
                 if _perime and _rax and _rax != src_xreg \
                         and not self._coupe("V2_NO_CHAINE_PERIMEE_LUE"):
                     src_xreg = _rax
@@ -7574,6 +8433,8 @@ class InstrSelector:
                 src_xreg = self._ptr_reg[src.raw]
                 lo_of = {"XWA": "WA", "XBC": "BC", "XDE": "DE", "XHL": "HL",
                          "XIX": "IX", "XIY": "IY", "XIZ": "IZ"}.get(src_xreg)
+                if lo_of and _largeur_reg(dst_reg) == 1 and not self._coupe("V2_NO_OCTET_DEPUIS_CHAINE"):
+                    lo_of = {"WA": "A", "BC": "C", "DE": "E", "HL": "L"}.get(lo_of, lo_of + "L")
                 if lo_of and dst_reg != lo_of:
                     self._emit(f"ld{TAB}{dst_reg},{lo_of}")
                 return
@@ -7691,6 +8552,7 @@ class InstrSelector:
         self._peephole_index_16()
         self._peephole_post_inc_copie()
         self._peephole_ext_avant_mul()
+        self._peephole_ext_haut_mort()
         self._peephole_copie_inutile()
         self._peephole_copie_renommee()
         self._peephole_copie_retour_appel()
@@ -7707,6 +8569,7 @@ class InstrSelector:
         self._peephole_lda_sans_deplacement()
         self._peephole_ret_conditionnel()
         self._peephole_ld_aller_retour()
+        self._peephole_masque_octet()
         self._out_avant_chaine = list(self.out)
         self._peephole_chaine_octet()
         return self.out
@@ -9033,6 +9896,27 @@ class InstrSelector:
                 continue
             i += 1
 
+    def _peephole_ext_haut_mort(self) -> None:
+        if self._coupe("V2_NO_EXT_HAUT_MORT"):
+            return
+        ext = re.compile(r"^\t(?:exts|extz)\t(X(?:WA|BC|DE|HL|IX|IY|IZ))$")
+        i = 0
+        while i < len(self.out):
+            m = ext.match(self.out[i])
+            if m and self._x_mort_apres(m.group(1), i + 1, ("hi",)):
+                del self.out[i]
+                continue
+            i += 1
+
+    def _peephole_masque_octet(self) -> None:
+        if self._coupe("V2_NO_MASQUE_OCTET_HAUT"):
+            return
+        haut = {"WA": "W", "BC": "B", "DE": "D", "HL": "H"}
+        for i, l in enumerate(self.out):
+            m = re.fullmatch(r"\tand\t(WA|BC|DE|HL),0xff", l)
+            if m and self._drapeaux_morts_apres(i + 1):
+                self.out[i] = f"{TAB}ld{TAB}{haut[m.group(1)]},0x0"
+
     def _peephole_chargement_tronque(self) -> None:
         if self._coupe("V2_NO_CHARGEMENT_TRONQUE"):
             return
@@ -9526,8 +10410,14 @@ class InstrSelector:
                 _vider()
                 continue
             if sc.str_value is not None:
-                lit = sc.str_value.replace('"', '""')
-                self._emit(f'db "{lit}"' + (",0" if sc.str_nul else ""))
+                lit = ",".join(f'"{a}"' if a else str(ord(c) & 0xFF) for a, c in
+                               re.findall(r'([ !#-\[\]-~]+)|([^ !#-\[\]-~])', sc.str_value, re.S)) or '""'
+                _nz = len(sc.str_value) + (1 if sc.str_nul else 0)
+                if not _genv("V2_NO_CHAINE_LOCALE_COMPLETEE"):
+                    _manque = (self._aggregate_size(sc.type_) or 0) - _nz
+                else:
+                    _manque = 0
+                self._emit(f"db {lit}" + (",0" if sc.str_nul else "") + ",0" * max(0, _manque))
             elif sc.init_values:
                 values_str = ",".join(str(v) for v in sc.init_values)
                 mnem = {1: "db", 2: "dw", 4: "dl"}.get(
@@ -9657,6 +10547,16 @@ class InstrSelector:
                 _ft = bb.bid + 1
                 _nxt = layout[i + 1].bid if i + 1 < len(layout) else None
                 _in_layout = {b.bid for b in layout}
+                _tours = 0
+                while _ft not in _in_layout and _tours < 50 and not self._coupe("V2_NO_CHUTE_ALIAS_VIDE"):
+                    _bf = next((b for b in self.cfg.blocks if b.bid == _ft), None)
+                    if _bf is None or _bf.items or _bf.label not in self._exit_redirect:
+                        break
+                    _cib = self._exit_redirect[_bf.label]
+                    _bc = next((b for b in self.cfg.blocks if b.label == _cib), None)
+                    if _bc is None:
+                        break
+                    _ft, _tours = _bc.bid, _tours + 1
                 if _ft != _nxt and _ft in _in_layout:
                     _lbl = next((b.label for b in self.cfg.blocks
                                  if b.bid == _ft), None)
@@ -9996,7 +10896,9 @@ class InstrSelector:
         if self._coupe("V2_NO_CARGS_OUVERTS_LINEAIRE") \
                 or not hasattr(self, "_cargs_ouverts"):
             self._cargs_ouverts = 0
+        _gardees = self._cases_rangees_sures() if not self._coupe("V2_NO_CASE_RANGEE_JONCTION") else {}
         self._case_rangee.clear()
+        self._case_rangee.update(_gardees)
         self._x_tenu.clear()
         _preds = list(getattr(bb, "pred", ()) or ())
         _xs = self.__dict__.get("_xt_sortie") if self.__dict__.get("_xt_cfg") is self.cfg else None
@@ -10475,9 +11377,20 @@ class InstrSelector:
                 _pa = None if self._coupe("V2_NO_POP_ABRI_CMP_FUSIONNEE") \
                     else getattr(self, "_pop_apres", {}).get(id(it))
                 _n0 = len(self.out)
-                self._emit_compare_branch(it, items[i + 1])
+                self._sous_moitie_basse_chaine(it, self._emit_compare_branch, items[i + 1])
                 if _pa is not None:
                     self._poser_pop_avant_saut(_n0, _pa)
+                _pp = getattr(self, "_precopie_en_pile", None)
+                if _pp is not None and self._pos_of_item.get(id(it), -1) >= _pp[2] \
+                        and not self._coupe("V2_NO_PRECOPIE_CMP_FUSIONNEE"):
+                    self._poser_pop_avant_saut(_n0, _pp[1])
+                    self._loaded_base[_pp[1]] = _pp[0]
+                    _pv = getattr(self, "_precopie_preuve", None)
+                    if _pv is not None:
+                        self._loaded_base[_pp[1]] = _pv[0]
+                    self._precopie_preuve = None
+                    getattr(self, "_x_tenu", {}).pop(_pp[1], None)
+                    self._precopie_en_pile = None
                 i += 2
                 continue
             if isinstance(it, Call) and it.arg_bytes \
@@ -10855,6 +11768,9 @@ class InstrSelector:
                 self._used_labels.add(tgt)
                 self._flags_reg = None
             return
+        if isinstance(it, CallArg) and getattr(self, "_precopie_en_pile", None) is not None \
+                and not self._coupe("V2_NO_ABRI_PAS_SUR_ARGUMENT"):
+            raise SelectError(f"argument empilé sous une sauvegarde : {it!r}")
         if isinstance(it, Quad):
             if getattr(self, "_maillons_perdus", None):
                 self._relire_maillons_perdus(
@@ -10863,13 +11779,19 @@ class InstrSelector:
                      and not self._coupe("V2_NO_MAILLON_BASE_STORE")
                      else (it.a2,)) if it.op == "=" else (it.a1, it.a2),
                                              self._pos_of_item.get(id(it)))
+            self._sans_abri = None
             self._abriter_tenu_avant(it)
-            _tick_avant = self._x_tick
+            _tick_avant, _n_avant = self._x_tick, len(self.out)
+            _tenus = self._tenus_en_vie(it)
             if getattr(it, "re", None) is not None and it.re.kind == OperandKind.TEMP:
                 self.__dict__.setdefault("_tick_def", {})[it.re.raw] = _tick_avant
             self._quad_en_cours = it
             self._emit_quad(it)
             _pp = getattr(self, "_precopie_en_pile", None)
+            _ps_fait = False
+            if _pp is not None and self._pos_of_item.get(id(it), -1) >= _pp[2] \
+                    and not self._coupe("V2_NO_DEPILER_APRES_RANGEMENT"):
+                _ps_fait = self._vider_apres_quad(it)
             if _pp is not None:
                 _t, _dxp, _fin, _occp = _pp
                 _pos_it = self._pos_of_item.get(id(it))
@@ -10896,29 +11818,39 @@ class InstrSelector:
                         self._ptr_reg[_t] = _lib
                     self._emit(f"pop{TAB}{_dxp}")
                     self._arg_depth -= 4
+                    if getattr(self, "_pile_morte", 0):
+                        self._emit(f"lda{TAB}XSP,XSP+0x{self._pile_morte:x}")
+                        self._arg_depth -= self._pile_morte
+                        self._pile_morte = 0
                     self._loaded_base[_dxp] = _t
+                    _pv = getattr(self, "_precopie_preuve", None)
+                    if _pv is not None and _dxp == _pp[1]:
+                        self._loaded_base[_dxp] = _pv[0]
+                    self._precopie_preuve = None
                     getattr(self, "_x_tenu", {}).pop(_dxp, None)
                     self._precopie_en_pile = None
             self._noter_resultat_quad(it, _tick_avant)
+            if it.re is not None and it.re.kind == OperandKind.TEMP:
+                self.__dict__.setdefault("_tick_fin_def", {})[it.re.raw] = self._x_tick
             if getattr(self, "_maillons_perdus", None):
                 for _d in self._definis_par(it):
                     self._maillons_perdus.discard(_d.raw)
-            _ps = getattr(self, "_pending_post_store", None)
-            if _ps is not None:
-                self._pending_post_store = None
-                _off, _reg = _ps
-                _ext = getattr(self, "_pending_post_ext", None)
-                self._pending_post_ext = None
-                if _ext and _reg in self._X_OF:
-                    _reg = self._X_OF[_reg]
-                    self._emit(f"{_ext}{TAB}{_reg}")
-                self._emit(f"ld{TAB}(XSP+0x{_off:x}),{_reg}")
-            _pa = getattr(self, "_pop_apres", {}).get(id(it))
-            if _pa is not None:
-                self._emit(f"pop{TAB}{_pa}")
-                self._arg_depth -= 4
-            if _ps is None:
+            if not _ps_fait:
+                _ps_fait = self._vider_apres_quad(it)
+            if not _ps_fait:
                 self._ranger_maillon_traversant(it)
+            if it.re is not None and (_o := self._spill_off.get(it.re.raw)) is not None \
+                    and any(re.match(rf"\tld\w?\t\(XSP(\+0x0*{_o + self._arg_depth:x})?\),", l)
+                            and ("+" in l.split(",")[0]) == bool(_o + self._arg_depth) or
+                            _o + self._arg_depth == 0 and l.startswith("\tld\t(XSP+0x0),") for l in self.out[_n_avant:]):
+                self.__dict__.setdefault("_cases_ecrites", set()).add(it.re.raw)
+            if self._sans_abri is not None:
+                self._verifier_sans_abri(it, _tick_avant, _n_avant)
+            if _tenus:
+                self._verifier_tenus(it, _tenus, _tick_avant, _n_avant)
+            if self._x_tick != _tick_avant:
+                self._verifier_loges(it, _tick_avant, _n_avant)
+                self._verifier_locales_chaine(it, _tick_avant, _n_avant)
             return
         if isinstance(it, (CallArg, Call)):
             if isinstance(it, CallArg) and getattr(self, "_maillons_perdus", None):
@@ -10960,6 +11892,29 @@ class InstrSelector:
             _d.append(_x)
 
     def _emit_quad(self, q: Quad) -> None:
+        _n304 = len(self.out)
+        if self.__dict__.get("_notes_304"):
+            _p304 = self._pos_of_item.get(id(q))
+            for _x, (_v, _av) in list(self._notes_304.items()):
+                _iv = self.fl.intervals.get(_v)
+                if self._loaded_base.get(_x) != _v:
+                    del self._notes_304[_x]
+                elif _p304 is not None and _iv is not None and _iv.end < _p304:
+                    del self._notes_304[_x]
+                    if _av is None:
+                        self._loaded_base.pop(_x, None)
+                    else:
+                        self._loaded_base[_x] = _av
+        lectures_perimees.emettre(self, q)
+        if q.op == "=" and len(self.out) == _n304 and q.re is not None and q.re.kind == OperandKind.TEMP \
+                and q.a2 is not None and q.a2.kind == OperandKind.LOCAL:
+            _x304 = self._ptr_reg.get(q.re.raw)
+            if _x304 in self._XLOW16 and self.alloc.mapping.get(q.a2.raw) == _x304 \
+                    and self._loaded_base.get(_x304) != q.re.raw and not self._coupe("V2_NO_COPIE_MUETTE_NOTEE"):
+                self.__dict__.setdefault("_notes_304", {})[_x304] = (q.re.raw, self._loaded_base.get(_x304))
+                self._loaded_base[_x304] = q.re.raw
+
+    def _emit_quad_corps(self, q: Quad) -> None:
         if _debug_lignes():
             self._ligne_c = q.line
         _n_out = len(self.out)
@@ -10984,7 +11939,22 @@ class InstrSelector:
                     and id(q) not in self._scaled_skip and id(q) not in self._const_scaled_skip \
                     and not self._coupe("V2_NO_BASE_VALEUR_REDEFINIE"):
                 _redef = [x for x, v in self._loaded_base.items() if v == q.a1.raw]
+            elif q.op in ("+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=") and q.a1 is not None \
+                    and q.a1.kind != OperandKind.DEREF and (q.a1.raw or "")[:1] in ("I", "P", "T", "@") \
+                    and not self._coupe("V2_NO_BASE_VALEUR_COMPOSEE"):
+                _redef = [x for x, v in self._loaded_base.items() if v == q.a1.raw]
+            if self.__dict__.get("_a_refaire"):
+                self._base_refaite(q)
+            _bases = {x: v for x, v in self._loaded_base.items() if v and v[0] == "@"}
+            _regl = {x: self._x_ecrit.get(x, 0) for x, v in _bases.items() if v == q.a1.raw} \
+                if q.op == "=" and q.a1 is not None and q.a1.kind == OperandKind.SYMBOL \
+                and not self._coupe("V2_NO_BASE_GLOBALE_REAFFECTEE") else {}
             self._emit_quad_base(q)
+            for _x, _n in _regl.items():
+                if self._x_ecrit.get(_x, 0) == _n and self._loaded_base.get(_x) == q.a1.raw:
+                    self._loaded_base[_x] = None
+            if _bases:
+                self._perimer_bases(_bases, _n_out)
             if _redef:
                 _rd = self.reg(q.a1)
                 _xd = self._X_OF.get(_rd or "") or (_rd if _rd in self._XLOW16 else None)
@@ -11000,6 +11970,106 @@ class InstrSelector:
                 and q.re.raw != q.a2.raw and q.re.raw in self._used \
                 and not self._coupe("V2_NO_RESULTAT_AFFECTATION_MEM"):
             self._emit_quad_base(Quad(op="=", a1=q.re, a2=q.a2, re=q.re, line=q.line))
+
+    def _perimer_bases(self, avant: dict, n_out: int) -> None:
+        if self._coupe("V2_NO_BASE_PERIMEE_QUAD"):
+            return
+        for x, v in avant.items():
+            if self._loaded_base.get(x) != v:
+                continue
+            mort = False
+            for l in self.out[n_out:]:
+                p = l.split(";")[0].replace(TAB, " ").split(None, 1)
+                if not p:
+                    continue
+                ops = [o.strip() for o in p[1].split(",")] if len(p) > 1 else []
+                if p[0].startswith("cal") and ops and ops[0].startswith("C9H_"):
+                    mort = mort or x in ("XWA", "XBC", "XDE", "XHL")
+                elif ops and p[0] not in self._MNEM_SANS_ECRITURE:
+                    d = ops[1] if len(ops) == 2 and p[0] in self._MNEM_DEST2 else ops[0]
+                    if d == x and p[0] in ("pop", "ld"):
+                        mort = False
+                    elif not d.startswith("(") and d != x and self._banc_x(d) == x:
+                        mort = True
+            if mort:
+                self._loaded_base.pop(x, None)
+
+    def _mort_avant_relecture(self, t: str, q) -> bool:
+        bb = next((b for b in self.cfg.blocks if any(i is q for i in b.items)), None)
+        if bb is None or not t.startswith("T"):
+            return False
+        apres = False
+        for it in bb.items:
+            if it is q:
+                apres = True
+                continue
+            if not apres:
+                continue
+            if any(o.raw == t for i, o in self._lecteurs_temps().get(t, ()) if i is it):
+                return False
+            if isinstance(it, Quad) and any(d.raw == t for d in self._definis_par(it)):
+                return True
+        return False
+
+    def _morte_partout(self, t: str, q) -> bool:
+        blocs = {b.bid: b for b in self.cfg.blocks}
+        ici = next((b for b in self.cfg.blocks if any(i is q for i in b.items)), None)
+        if ici is None or not t.startswith("T"):
+            return False
+        lus = {id(i) for i, o in self._lecteurs_temps().get(t, ()) if o.raw == t}
+
+        def _issue(items):
+            for it in items:
+                if id(it) in lus:
+                    return "lue"
+                if isinstance(it, Quad) and any(d.raw == t for d in self._definis_par(it)):
+                    return "ecrite"
+            return None
+        k = next(i for i, it in enumerate(ici.items) if it is q)
+        r = _issue(ici.items[k + 1:])
+        if r is not None:
+            return r == "ecrite"
+        pile, vus = list(ici.succ), set()
+        while pile:
+            b = pile.pop()
+            if b in vus or b not in blocs:
+                continue
+            vus.add(b)
+            r = _issue(blocs[b].items)
+            if r == "lue":
+                return False
+            if r is None:
+                pile.extend(blocs[b].succ)
+        return True
+
+    def _demenage_sur(self, pos: int, iv) -> bool:
+        lims = {}
+        for bb in self.cfg.blocks:
+            ps = [p for p in (self._pos_of_item.get(id(i)) for i in bb.items) if p is not None]
+            if ps:
+                lims[bb.bid] = (min(ps), max(ps))
+        ici = next((b for b, (a, z) in lims.items() if a <= pos <= z), None)
+        if ici is None or iv.end <= lims[ici][1]:
+            return True
+        suite = {b for b, (a, _z) in lims.items() if lims[ici][1] < a <= iv.end}
+        for bb in self.cfg.blocks:
+            if bb.bid in suite and any(p != ici and p not in suite for p in bb.pred):
+                return False
+            if bb.bid not in suite and bb.bid != ici and bb.bid in lims \
+                    and lims[bb.bid][0] <= pos and iv.start < lims[bb.bid][0] \
+                    and any(p == ici or p in suite for p in bb.pred):
+                return False
+        return True
+
+    def _auditer_jonction(self, re, quoi: str, xp, xa) -> None:
+        if not os.environ.get("V2_AUDIT_JONCTION"):
+            return
+        d = self.__dict__.setdefault("_audit_jonc", {}).setdefault(re.raw, set())
+        d.add("copie" if quoi == "copie" else f"{quoi} {xp}/{xa}")
+        if "copie" in d and len(d) > 1:
+            import sys as _s
+            print(f"JONCTION {self.fn.name} {re.raw} {sorted(d)} gc={getattr(self, '_gc_flag', None)}"
+                  f" spill={getattr(self, '_spill_idiome', None)}", file=_s.stderr)
 
     def _jonction_dans_alloc(self, q: Quad, n_out: int) -> None:
         re = q.re
@@ -11017,24 +12087,170 @@ class InstrSelector:
         if _src is not None and _src.kind == OperandKind.TEMP \
                 and not self._coupe("V2_NO_JONCTION_PLUS_ZERO"):
             _dz = self._def_by_temp.get(_src.raw)
+            for _ in range(8):
+                if _dz is None or _dz.op != "=" or _dz.a2 is None or _dz.a2.kind != OperandKind.TEMP \
+                        or self._temp_multi_def(_dz.a2.raw) or self._temp_multi_def(_src.raw) \
+                        or self._coupe("V2_NO_JONCTION_CHAINE_COPIES"):
+                    break
+                _dz = self._def_by_temp.get(_dz.a2.raw)
             if _dz is not None and _dz.op in ("+", "-") and _dz.a2 is not None \
                     and _dz.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW) and _dz.a2.index == 0 \
                     and _dz.a1 is not None and _dz.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
                     and _xp in self._XLOWS and self._x_tient_copie(_xp, _dz.a1):
                 _src = _dz.a1
+            if _xp in self._XLOWS and not self._x_tient_copie(_xp, _src) \
+                    and not self._coupe("V2_NO_JONCTION_CHAINE_MIXTE"):
+                _cur = _src
+                for _ in range(12):
+                    if _cur.kind != OperandKind.TEMP or self._temp_multi_def(_cur.raw):
+                        break
+                    _dc = self._def_by_temp.get(_cur.raw)
+                    if _dc is not None and _dc.op == "=" and _dc.a2 is not None:
+                        _cur = _dc.a2
+                    elif _dc is not None and _dc.op in ("+", "-") and _dc.a1 is not None and _dc.a2 is not None \
+                            and _dc.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L,
+                                                OperandKind.IMM_RAW) and _dc.a2.index == 0:
+                        _cur = _dc.a1
+                    else:
+                        break
+                    if _cur.kind not in (OperandKind.TEMP, OperandKind.LOCAL):
+                        break
+                    if self._x_tient_copie(_xp, _cur):
+                        _src = _cur
+                        break
         if _xp in self._XLOWS and not self._x_tient_copie(_xp, re) \
                 and not (_src is not None and self._x_tient_copie(_xp, _src)):
             _der = self.out[-1].strip().split(TAB) if len(self.out) > n_out else []
             if not (len(_der) >= 2 and _der[0] in ("ld", "lda", "extz", "exts")
                     and _der[1].split(",")[0] == _xp):
+                self._auditer_jonction(re, "sans preuve", _xp, _xa)
                 _xp = None
         if _xa not in self._XLOWS or _xp not in self._XLOWS or _xp == _xa \
-                or self._r16_habite(self._XLOWS[_xa], q):
+                or (self._r16_habite(self._XLOWS[_xa], q) and not self._occupants_morts_ici(_xa, q)):
+            if _xp in self._XLOWS and _xa in self._XLOWS and _xp != _xa:
+                self._auditer_jonction(re, "habité", _xp, _xa)
+                self.__dict__.setdefault("_jonction_habite", set()).add(re.raw)
             return
+        if re.raw in self.__dict__.get("_jonction_habite", ()) and not self._coupe("V2_NO_JONCTION_DECISION_UNIQUE"):
+            self._auditer_jonction(re, "habité (bras précédent)", _xp, _xa)
+            return
+        self._auditer_jonction(re, "copie", _xp, _xa)
         self._emit(f"ld{TAB}{_xa},{_xp}")
         self._ptr_reg[re.raw] = _xa
         self._loaded_base[_xa] = re.raw
         self._x_tenu[_xa] = (re.raw, self._x_ecrit.get(_xa, 0))
+
+    def _x_libre_pour(self, raw: str, prefere: str) -> "str | None":
+        iv = self.fl.intervals.get(raw)
+        if iv is None:
+            return None
+        pris = set(self._bancs_params_hoistes())
+        for tb in (self.alloc.mapping, self._ptr_reg):
+            for v, r in tb.items():
+                jv = self.fl.intervals.get(v)
+                if v != raw and r is not None and jv is not None and jv.start < iv.end and jv.end > iv.start:
+                    pris.add(self._banque_r16(r))
+        for x in (prefere, "XBC", "XDE", "XHL", "XIX", "XIY"):
+            if x in self._XLOWS and x != "XWA" and self._banque_r16(x) not in pris \
+                    and (x not in ("XIX", "XIY") or getattr(self, "_cadre_ouvert", False)):
+                return x
+        return None
+
+    def _occupants_morts_ici(self, x: str, q: Quad) -> bool:
+        if self._coupe("V2_NO_OCCUPANTS_MORTS_ICI"):
+            return False
+        bb = next((b for b in self.cfg.blocks if any(it is q for it in b.items)), None)
+        pos = self._pos_of_item.get(id(q))
+        if bb is None or pos is None:
+            return False
+        r16 = self._XLOWS[x]
+        banc = self._banque_r16(r16)
+        if banc in self._bancs_params_hoistes() or banc in self._bancs_detournes(q, pos):
+            return False
+        lies = {o.raw for o in (q.a1, q.a2, q.re) if o is not None}
+        occ = {v for t in (self.alloc.mapping, self._ptr_reg) for v, r in t.items()
+               if v not in lies and r is not None and self._banque_r16(self._XLOWS.get(r, r)) == banc}
+        occ |= {v for v, br in self._indexed_addr.items() if v not in lies
+                and any(r is not None and self._banque_r16(self._XLOWS.get(r, r)) == banc for r in br)}
+        occ = {v for v in occ if (iv := self.fl.intervals.get(v)) is not None and iv.start <= pos <= iv.end}
+        if not occ or occ & set(self.fl.live_out.get(bb.bid, ())):
+            return False
+        apres = False
+        for it in bb.items:
+            if it is q:
+                apres = True
+                continue
+            if not apres:
+                continue
+            ops = [getattr(it, a, None) for a in ("a1", "a2", "re", "cond", "arg", "callee")]
+            for o in ops:
+                while o is not None:
+                    if o.raw in occ:
+                        return False
+                    o = getattr(o, "base", None)
+        return True
+
+    def _lecteurs_temps(self) -> dict:
+        t = getattr(self, "_lecteurs_temps_idx", None)
+        if t is None:
+            t = {}
+            for bb in self.cfg.blocks:
+                for it in bb.items:
+                    if isinstance(it, Quad):
+                        ops = [it.a2] if it.op == "=" else [it.a1, it.a2]
+                        ops += [o for o in (it.a1, it.re) if o is not None and o.kind == OperandKind.DEREF]
+                    else:
+                        ops = [getattr(it, a, None) for a in ("cond", "arg", "callee")]
+                    for o in ops:
+                        while o is not None:
+                            if o.kind == OperandKind.TEMP:
+                                t.setdefault(o.raw, []).append((it, o))
+                            o = getattr(o, "base", None)
+            self._lecteurs_temps_idx = t
+        return t
+
+    def _tronquer_hors_chaine(self, q: Quad) -> bool:
+        a1, a2 = q.a1, q.a2
+        if a1 is None or a2 is None or a1.kind != OperandKind.TEMP or a2.kind != OperandKind.TEMP \
+                or a1.raw not in self._ptr_reg or a1.raw in self._spill_off or a1.raw in self._temp_override \
+                or a1.raw in self._indexed_addr or self._type_size(self._op_type(a1)) != 2 \
+                or self._type_size(self._op_type(a2)) != 4 or self._coupe("V2_NO_TRONQUER_HORS_CHAINE"):
+            return False
+        r = self.alloc.mapping.get(a1.raw)
+        if r not in self._X_OF or self._X_OF[r] not in self._XLOWS or self._r16_habite(r, q):
+            return False
+        lect, vus, file = self._lecteurs_temps(), {a1.raw}, [a1.raw]
+        while file:
+            for it, o in lect.get(file.pop(), ()):
+                if o.raw not in vus:
+                    return False
+                if not isinstance(it, Quad):
+                    continue
+                if id(it) in self._scaled_emit or id(it) in self._scaled_skip \
+                        or any(x is not None and x.kind == OperandKind.DEREF and x.base is not None
+                               and x.base.raw == o.raw for x in (it.a1, it.a2, it.re)):
+                    return False
+                d = it.a1 if it.op == "=" else it.re
+                if d is None or d.kind != OperandKind.TEMP:
+                    continue
+                if (self._type_size(self._op_type(d)) or 4) == 4 or (it.op != "=" and d.raw in self._ptr_reg):
+                    return False
+                if it.op == "=" and d.raw not in vus:
+                    vus.add(d.raw)
+                    file.append(d.raw)
+        lieu = self._facteur_lieu(a2)
+        if lieu is None or lieu[0] == "I":
+            return False
+        src = self._XLOWS[lieu[1]] if lieu[0] == "X" else lieu[1]
+        if src != r:
+            self._emit(f"ld{TAB}{r},{src}")
+        for v in vus:
+            if self.alloc.mapping.get(v) == r:
+                self._ptr_reg.pop(v, None)
+        self._ptr_reg.pop(a1.raw, None)
+        self._loaded_base.pop(self._X_OF[r], None)
+        self._flags_reg = None
+        return True
 
     def _emit_quad_base(self, q: Quad) -> None:
         op = q.op
@@ -11046,12 +12262,62 @@ class InstrSelector:
         if id(q) in getattr(self, "_mul_elargi", ()):
             self._emit_mul_elargi(q)
             return
+        if op == "=" and self._tronquer_hors_chaine(q):
+            return
         if op == "=" and self._copie_agregat(q):
             return
         if id(q) in self._scaled_emit:
             self._emit_scaled_addr(self._scaled_emit[id(q)], q)
             return
         if id(q) in self._scaled_skip:
+            if op == "=" and q.re is not None and q.a2 is not None and q.a2.kind == OperandKind.TEMP \
+                    and q.a1 is not None and q.a1.kind == OperandKind.TEMP and q.a1.raw == q.re.raw \
+                    and q.re.raw not in self._ptr_reg \
+                    and (self._type_size(self._op_type(q.re)) or 0) == 4 \
+                    and not self._coupe("V2_NO_COPIE_ABSORBEE_VERS_ALLOC"):
+                _xs, _ra = self._ptr_reg.get(q.a2.raw), self.reg(q.re)
+                _xd = self._X_OF.get(_ra, _ra)
+                if _xs in self._XLOWS and _xd in self._XLOWS and _xs != _xd \
+                        and self._loaded_base.get(_xs) in (q.a2.raw, q.re.raw):
+                    self._emit(f"ld{TAB}{_xd},{_xs}")
+                    self._loaded_base[_xd] = q.re.raw
+            if op == "=" and q.re is not None and q.a2 is not None and q.a2.kind == OperandKind.TEMP \
+                    and q.a1 is not None and q.a1.kind == OperandKind.TEMP and q.a1.raw == q.re.raw \
+                    and q.re.raw not in self._spill_off and self.reg(q.re) is None \
+                    and self._temp_multi_def(q.re.raw) \
+                    and (self._type_size(self._op_type(q.re)) or 0) == 4 \
+                    and not self._coupe("V2_NO_COPIE_ABSORBEE_SANS_LOGEMENT"):
+                _xs, _xd = self._ptr_reg.get(q.a2.raw), self._ptr_reg.get(q.re.raw)
+                if _xs in self._XLOWS and self._loaded_base.get(_xs) in (q.a2.raw, q.re.raw):
+                    if _xd is None:
+                        _xd = self._x_libre_pour(q.re.raw, _xs)
+                        if _xd is None:
+                            raise SelectError(f"jonction {q.re.raw} sans logement")
+                        self._ptr_reg[q.re.raw] = _xd
+                    if _xd != _xs:
+                        self._emit(f"ld{TAB}{_xd},{_xs}")
+                    self._loaded_base[_xd] = q.re.raw
+                    self._noter_tenu(_xd, q.re.raw)
+            return
+        self._charger_adresse_cadre(q)
+        _bfc = self._champ_bits_cadre(q)
+        if _bfc:
+            _sv = [(b.raw, self._frame_addr[b.raw], self._ptr_reg.get(b.raw), self._temp_override.get(b.raw)) for b in _bfc]
+            for b in _bfc:
+                self._calculer_adresse_cadre(b, q)
+            for b in _bfc:
+                self._frame_addr.pop(b.raw, None)
+            try:
+                self._emit_quad_base(q)
+            finally:
+                for r, dep, pr, ov in _sv:
+                    self._loaded_base.pop(self._ptr_reg.get(r), None)
+                    self._frame_addr[r] = dep
+                    for d, v in ((self._ptr_reg, pr), (self._temp_override, ov)):
+                        if v is None:
+                            d.pop(r, None)
+                        else:
+                            d[r] = v
             return
         if id(q) in self._const_scaled_emit:
             self._emit_const_scaled_addr(self._const_scaled_emit[id(q)], q)
@@ -11095,7 +12361,12 @@ class InstrSelector:
         if op in _ALU_REG:
             if self._neutre_sur_produit(q):
                 return
+            self._ext_apres = None
             self._emit_binop(q)
+            if self._ext_apres is not None and self._ext_apres[0] == id(q):
+                self._emit(f"{self._ext_apres[2]}{TAB}{self._ext_apres[1]}")
+                self._flags_reg = None
+            self._ext_apres = None
             return
         if op in ("+=", "-="):
             self._emit_compound(q)
@@ -11108,6 +12379,13 @@ class InstrSelector:
                                                        OperandKind.LOCAL,
                                                        OperandKind.PARAM):
             self._emit_compound_logical_reg(q)
+            return
+        if op in ("/=", "%=") and q.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                and (self._signed_op(q.a1) or self._type_size(self._op_type(q.a1)) != 2) \
+                and not self._coupe("V2_NO_DIV_COMPOSEE_SIGNEE"):
+            _q2 = Quad(op=op[0], a1=q.a1, a2=q.a2, re=q.a1, line=q.line)
+            self._pos_of_item[id(_q2)] = self._pos_of_item.get(id(q))
+            self._emit_quad_base(_q2)
             return
         if op in ("/=", "%=") and q.a1.kind in (OperandKind.TEMP,
                                                   OperandKind.LOCAL):
@@ -11178,11 +12456,16 @@ class InstrSelector:
                     mnem = "sra" if signed else "srl"
                 k = q.a2.index & 0x1F
                 addr = f"({q.a1.name})"
-                _r = "XWA" if sz >= 4 else ("WA" if sz >= 2 else "A")
+                _xt, _pt = self._x_travail(q)
+                _r = _xt if sz >= 4 else (self._XLOW16[_xt] if sz >= 2 else self._BYTE_REG[self._XLOW16[_xt]])
+                if _pt:
+                    self._emit(f"push{TAB}{_xt}")
                 self._emit(f"ld{TAB}{_r},{addr}")
                 if k or self._coupe("V2_NO_DECALAGE_IMM_DECOUPE"):
                     self._emit(f"{mnem}{TAB}0x{k:x},{_r}")
                 self._emit(f"ld{TAB}{addr},{_r}")
+                if _pt:
+                    self._emit(f"pop{TAB}{_xt}")
                 self._flags_reg = None
                 return
         if op in ("<<=", ">>=") and q.a1.kind == OperandKind.PARAM \
@@ -11433,7 +12716,7 @@ class InstrSelector:
                     self._emit(f"ld{TAB}(XSP+0x{self._spill_off[q.re.raw] + self._arg_depth:x}),{target}")
             return
         if op in _CMP_TRUE_JUMP:
-            self._emit_compare_value(q)
+            self._sous_moitie_basse_chaine(q, self._emit_compare_value)
             return
         _dec_var = op in ("<<=", ">>=") and q.a2.kind not in (
             OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW) \
@@ -11456,6 +12739,27 @@ class InstrSelector:
         if op is None or op.kind not in (OperandKind.TEMP, OperandKind.LOCAL):
             return False
         return op.raw in self._returned_temps
+
+    def _sous_moitie_basse_chaine(self, q: Quad, emettre, *reste) -> None:
+        poses = []
+        if not self._coupe("V2_NO_CMP_MOITIE_BASSE_CHAINE"):
+            for o in (q.a1, q.a2):
+                if o is None or o.kind != OperandKind.TEMP or o.raw in self._temp_override \
+                        or o.raw in self._spill_off or o.raw in self._indexed_addr \
+                        or self._type_size(self._op_type(o)) != 2:
+                    continue
+                x = self._ptr_reg.get(o.raw)
+                lo = self._XLOW16.get(x) if x else None
+                if lo is None or lo == self.reg(o) \
+                        or not (self._x_prouve(o) == x or self._loaded_base.get(x) == o.raw):
+                    continue
+                self._temp_override[o.raw] = lo
+                poses.append(o.raw)
+        try:
+            emettre(q, *reste)
+        finally:
+            for v in poses:
+                self._temp_override.pop(v, None)
 
     def _emit_compare_value(self, q: Quad) -> None:
         dst = self.reg(q.re)
@@ -11653,6 +12957,14 @@ class InstrSelector:
         self._emit(f"scc{TAB}{cc_map[q.op]},{dst}")
         self._flags_reg = None
         self._hl_holds = q.re.raw if dst == "HL" else None
+
+    def _ranger_case_deref_acc(self, q, dst: str) -> None:
+        if q.re is None or q.re.raw not in self._spill_off or not dst.startswith("X") \
+                or self._coupe("V2_NO_DEREF_ACC_CASE"):
+            return
+        _m = self._mem_or_reg(q.re, False)
+        if _m.startswith("(XSP"):
+            self._emit(f"ld{TAB}{_m},{dst}")
 
     def _mem_or_reg(self, op: Operand, byte: bool) -> str:
         if op.kind == OperandKind.DEREF and op.base is not None:
@@ -11853,6 +13165,17 @@ class InstrSelector:
             cur = dq.a2
             vu.add(cur.raw)
         return t[0] in vu
+
+    def _maillons_u32(self, op) -> list:
+        out, cur = [], op
+        while cur is not None and cur.kind == OperandKind.TEMP:
+            dq = self._def_by_temp.get(cur.raw)
+            if dq is None or dq.op != "=" or dq.a2 is None or dq.a2.kind != OperandKind.TEMP \
+                    or dq.a2.raw in out or self._type_size(self._op_type(dq.a2)) != 4:
+                break
+            cur = dq.a2
+            out.append(cur.raw)
+        return out
 
     def _x_prouve_copie(self, op) -> "str | None":
         x = self._x_prouve(op)
@@ -12180,6 +13503,9 @@ class InstrSelector:
                 areg = self._BYTE_REG[_w] if byte else _w
             elif "XSP" not in a1o and "XSP" not in a2o:
                 _abri_a2 = "XWA"
+            elif all("XSP" not in o or re.match(r"^\(XSP\+0x[0-9a-fA-F]+\)$", o) for o in (a1o, a2o)) \
+                    and not self._coupe("V2_NO_CP_ABRI_PILE"):
+                _abri_a2 = "XWA"
         _bancs_a2 = self._bancs_de_l_adresse(a2o)
         if _bancs_a2 and self._banque_r16(areg) in _bancs_a2:
             _pris = set(_bancs_a2)
@@ -12237,6 +13563,9 @@ class InstrSelector:
             self._emit(f"push{TAB}{_abri}")
             if _a1o_pousse is not None:
                 a1o = _a1o_pousse
+            _m2 = re.match(r"^\(XSP\+0x([0-9a-fA-F]+)\)$", a2o)
+            if _m2 and not self._coupe("V2_NO_CP_ABRI_PILE"):
+                a2o = f"(XSP+0x{int(_m2.group(1), 16) + 4:x})"
         if byte and a1o in ("IX", "IY"):
             self._emit(f"ld{TAB}WA,{a1o}")
         else:
@@ -12360,8 +13689,10 @@ class InstrSelector:
                 if dr is None and dst.kind in (OperandKind.TEMP,
                                                OperandKind.LOCAL):
                     _sc = "A" if byte else "WA"
+                    if not byte and self._type_size(self._op_type(dst)) == 4 and not self._coupe("V2_NO_CONST_ADR_CASE32"):
+                        _sc = "XWA"
                     if dst.raw in self._spill_off:
-                        dr = "WA"
+                        dr = "WA" if _sc != "XWA" or self._type_size(self._deref_type(q.a2)) in (1, 2) else "XWA"
                         self._pending_post_store = (
                             self._spill_off[dst.raw] + self._arg_depth, _sc)
                     elif dst.kind == OperandKind.TEMP:
@@ -12569,6 +13900,11 @@ class InstrSelector:
             if not byte and self._deref_value_size(q.a1) == 4 \
                     and not self._coupe("V2_NO_CONST_ADR_LARGEUR"):
                 v = q.a2.index & 0xFFFFFFFF
+                if not self._scratch_vivant("WA", q) and not self._coupe("V2_NO_CONST_ADR_U32_XWA"):
+                    self._emit(f"ld{TAB}XWA,0x{v:x}")
+                    self._emit(f"{'add' if op == '+=' else 'sub'}{TAB}(0x{addr:x}),XWA")
+                    self._flags_reg = None
+                    return
                 m1, m2 = ("addw", "adcw") if op == "+=" else ("subw", "sbcw")
                 self._emit(f"{m1}{TAB}(0x{addr:x}),0x{v & 0xFFFF:x}")
                 self._emit(f"{m2}{TAB}(0x{(addr + 2) & 0xFFFFFFFF:x}),0x{v >> 16:x}")
@@ -12603,6 +13939,51 @@ class InstrSelector:
             self._emit(f"{mnem}{TAB}(0x{addr:x}),{reg}")
             self._flags_reg = None
             return
+        if op in ("+=", "-=", "&=", "|=", "^=") and q.a2 is not None \
+                and q.a2.kind == OperandKind.DEREF and q.a2.base is not None \
+                and q.a2.base.raw in self._const_addr \
+                and q.a1.kind in (OperandKind.SYMBOL, OperandKind.LOCAL, OperandKind.TEMP, OperandKind.PARAM) \
+                and not self._coupe("V2_NO_CONST_ADR_SOURCE_COMPOSE"):
+            _pos = self._pos_of_item.get(id(q))
+            _ivr = self.fl.intervals.get(q.re.raw) if q.re is not None else None
+            _wd = self._type_size(self._op_type(q.a1)) or 2
+            _ws = self._deref_value_size(q.a2) or 2
+            if _wd in (1, 2, 4) and _ws in (1, 2, 4) and (_ivr is None or _pos is None or _ivr.end <= _pos):
+                _rd = self.reg(q.a1) if q.a1.kind != OperandKind.SYMBOL else None
+                _bd = self._banque_r16(_rd) if _rd else None
+                _r = next((r for r in ("WA", "HL", "DE", "BC") if r != _bd and not self._r16_habite(r, q)), None)
+                _pousse = _r is None
+                if _pousse:
+                    _r = next(r for r in ("WA", "HL", "DE", "BC") if r != _bd)
+                    self._emit(f"push{TAB}{self._X_OF[_r]}")
+                    self._arg_depth += 4
+                _x = self._X_OF[_r]
+                _nom = {1: self._BYTE_REG[_r], 2: _r, 4: _x}
+                _src = f"(0x{self._const_addr[q.a2.base.raw]:x})"
+                self._emit(f"ld{TAB}{_nom[min(_wd, _ws)]},{_src}")
+                _ext = "exts" if self._signed_op(q.a2) else "extz"
+                if _ws == 1 and _wd > 1:
+                    self._emit(f"{_ext}{TAB}{_r}")
+                if _ws < 4 and _wd == 4:
+                    self._emit(f"{_ext}{TAB}{_x}")
+                if _rd is not None:
+                    _dst = {1: self._BYTE_REG.get(_bd) or {"IX": "IXL", "IY": "IYL", "IZ": "IZL"}.get(_bd, _rd),
+                            2: _bd, 4: self._X_OF.get(_bd, _rd)}[_wd]
+                elif q.a1.kind == OperandKind.SYMBOL:
+                    _dst = f"({q.a1.name})"
+                elif q.a1.raw in self._spill_off:
+                    _dst = f"(XSP+0x{self._spill_off[q.a1.raw] + self._arg_depth:x})"
+                elif q.a1.kind == OperandKind.PARAM:
+                    _dst = f"(XSP+0x{self.param_off.get(q.a1.index, 4) + self._arg_depth:x})"
+                else:
+                    raise SelectError(f"const-addr : destination sans lieu : {q!r}")
+                self._emit(f"{ {'+=': 'add', '-=': 'sub', '&=': 'and', '|=': 'or', '^=': 'xor'}[op]}{TAB}{_dst},{_nom[_wd]}")
+                if _pousse:
+                    self._arg_depth -= 4
+                    self._emit(f"pop{TAB}{_x}")
+                self._flags_reg = None
+                self._hl_holds = None
+                return
         if q.op == "ADDR" and q.a1.kind == OperandKind.DEREF \
                 and q.a1.base is not None and q.a1.base.raw in self._const_addr:
             self._const_addr[q.re.raw] = self._const_addr[q.a1.base.raw]
@@ -12631,6 +14012,10 @@ class InstrSelector:
             return True
         if q.op in ("&=", "|=", "^=") and q.a1.kind == OperandKind.SYMBOL and q.a1.name \
                 and not self._coupe("V2_NO_COMPOSE_LOGIQUE_SYM_PTR"):
+            return False
+        _IMM = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW)
+        if q.op in ("&", "|", "^") and q.a2 is not None and q.a1.kind not in _IMM and q.a2.kind not in _IMM \
+                and not self._coupe("V2_NO_LOGIQUE_HORS_PTR"):
             return False
         tgt = q.a1 if q.op == "=" else q.re
         return (tgt is not None and tgt.kind == OperandKind.TEMP
@@ -12871,6 +14256,18 @@ class InstrSelector:
                 return None
         return self.param_off.get(op.index)
 
+    def _sert_de_valeur(self, q: Quad) -> bool:
+        t = q.re.raw
+        for bb in self.cfg.blocks:
+            for it in bb.items:
+                if it is q:
+                    continue
+                for o in ((it.a1 if not (isinstance(it, Quad) and it.op == "=") else None, it.a2) if isinstance(it, Quad)
+                          else (getattr(it, "arg", None), getattr(it, "callee", None), getattr(it, "a1", None))):
+                    if isinstance(o, Operand) and o.kind == OperandKind.TEMP and o.raw == t:
+                        return True
+        return False
+
     def _emit_frame_index(self, q: Quad, base: int) -> None:
         xr_idx = self._ptr_reg.get(q.a2.raw)
         idx = self._XLOWS.get(xr_idx) if xr_idx else None
@@ -12907,6 +14304,9 @@ class InstrSelector:
         self._emit(f"lda{TAB}{xreg},XSP+0x{base + self._arg_depth:x}")
         _tout = (idx in ("BC", "DE", "HL", "IX", "IY", "IZ")
                  and self._coupe("V2_FRAMEFOLD_TOUT"))
+        if idx in ("BC", "DE", "HL", "IX", "IY", "IZ") and not _tout and self._sert_de_valeur(q) \
+                and not self._coupe("V2_NO_CADRE_INDEXE_VALEUR"):
+            _tout = True
         if (idx in ("WA", "A") or _tout) and _genv("V2_NO_FRAMEFOLD") != "1":
             self._emit(f"lda{TAB}{xreg},{xreg}+{idx if _tout else ('WA' if idx == 'WA' else 'A')}")
             self._indexed_addr[q.re.raw] = (xreg, None)
@@ -12925,12 +14325,246 @@ class InstrSelector:
                 and q.a1.raw not in self._frame_addr
                 and not self._coupe("V2_NO_CADRE_A2"))
 
+    _cadre_lu = False
+
+    def _charger_adresse_cadre(self, q: Quad) -> None:
+        if q.op not in ("-", "==", "!=", "<", ">", "<=", ">=") or self._coupe("V2_NO_ADRESSE_CADRE_CHARGEE"):
+            return
+        for o in (q.a1, q.a2):
+            if o is None or o.kind != OperandKind.TEMP or o.raw not in self._frame_addr \
+                    or self._loaded_base.get(self._ptr_reg.get(o.raw)) == o.raw:
+                continue
+            self._calculer_adresse_cadre(o, q)
+
+    def _jonction_adresse_cadre(self, q: Quad) -> None:
+        t, dep = q.a1.raw, self._frame_addr[q.a2.raw] + self._arg_depth
+        r = self._ptr_reg.get(t) or self.reg(q.a1)
+        r = self._X_OF.get(r, r)
+        if r is None and t in self._spill_off:
+            x = self._x_travail_cadre(q)
+            self._emit(f"lda{TAB}{x},XSP+0x{dep:x}")
+            self._emit(f"ld{TAB}(XSP+0x{self._spill_off[t] + self._arg_depth:x}),{x}")
+            return
+        if r is None:
+            r = self._x_libre_pour(t, "XHL")
+            if r is None:
+                raise SelectError(f"jonction d'adresse de cadre {t} sans logement")
+        self._emit(f"lda{TAB}{r},XSP+0x{dep:x}")
+        self._ptr_reg.setdefault(t, r)
+        self._jonctions_cadre = getattr(self, "_jonctions_cadre", frozenset()) | {t}
+        self._loaded_base[r] = t
+        self._noter_tenu(r, t)
+
+    def _champ_bits_cadre(self, q: Quad):
+        if q.op != "=" or self._coupe("V2_NO_CHAMP_DE_BITS_CADRE"):
+            return []
+        return [o.base for o in (q.a1, q.a2) if o is not None and o.kind == OperandKind.DEREF and o.base is not None
+                and o.base.raw in self._frame_addr and self._champ_de_bits(o) is not None]
+
+    def _calculer_adresse_cadre(self, o, q: Quad) -> str:
+        if True:
+            autres = "".join(f"{self._ptr_reg.get(v.raw) or ''} {self.reg(v) or ''} " for v in (q.a1, q.a2, q.re)
+                             if v is not None and v is not o and v.kind in (OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM))
+            try:
+                x = self._x_travail_cadre(q, "XWA " + autres)
+            except SelectError:
+                x = self._xreg_libre_chaine("XWA", q)
+                if x is None or self._XLOW16[x] in re.findall(r"[XQ]?(WA|BC|DE|HL|IX|IY|IZ)", autres):
+                    raise
+            self._emit(f"lda{TAB}{x},XSP+0x{self._frame_addr[o.raw] + self._arg_depth:x}")
+            self._ptr_reg[o.raw] = x
+            self._temp_override[o.raw] = x
+            self._loaded_base[x] = o.raw
+            self._noter_tenu(x, o.raw)
+            return x
+
+    def _x_travail_cadre(self, q: Quad, evite: str = "") -> str:
+        pris = {self._banque_r16(x) for x in re.findall(r"[XQ]?(?:WA|BC|DE|HL|IX|IY|IZ)", evite)} | set(self._bancs_params_hoistes())
+        for o in (q.a1, q.a2, q.re):
+            r = self.reg(o) if o is not None and o.kind in (OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM) else None
+            pris |= {self._banque_r16(x) for x in (r, self._ptr_reg.get(o.raw) if o is not None else None) if x}
+        for x in ("XWA", "XBC", "XDE", "XHL"):
+            if self._banque_r16(self._XLOW16[x]) not in pris and not self._r16_habite(self._XLOW16[x], q):
+                return x
+        raise SelectError(f"calcul 32 bits de cadre sans registre libre: {q!r}")
+
+    def _x_ou_vit(self, o):
+        p, a = self._ptr_reg.get(o.raw), self.reg(o)
+        a = self._X_OF.get(a, a)
+        if p is None or p == a or a not in self._XLOW16:
+            return p or a
+        t = self._x_tenu.get(p)
+        if self._loaded_base.get(p) == o.raw or t is not None and t[0] == o.raw and self._x_ecrit.get(p, 0) == t[1]:
+            return p
+        return a
+
+    def _champ_cadre(self, o) -> bool:
+        return o is not None and o.kind == OperandKind.DEREF and o.base is not None and o.base.raw in self._frame_addr
+
+    def _x_depuis(self, x: str, o: Operand) -> None:
+        if o.kind in tuple(k for k in OperandKind if k.name.startswith("IMM")):
+            self._emit(f"ld{TAB}{x},0x{(o.index or 0) & 0xFFFFFFFF:x}")
+        elif self._champ_cadre(o):
+            n = self._deref_value_size(o) or 2; lo = self._XLOW16[x]; e = "exts" if self._signed_op(o) else "extz"
+            self._emit(f"ld{TAB}{ {1: self._BYTE_REG[lo], 2: lo}.get(n, x) },{self._deref_addr(o.base)}")
+            if n == 1:
+                self._emit(f"{e}{TAB}{lo}")
+            if n < 4:
+                self._emit(f"{e}{TAB}{x}")
+        else:
+            v = self._x_ou_vit(o) if o.kind in (OperandKind.TEMP, OperandKind.LOCAL) and self._type_size(self._op_type(o)) == 4 else None
+            if v in self._XLOW16 and v != self._ptr_reg.get(o.raw) and self._ptr_reg.get(o.raw) is not None:
+                if v != x:
+                    self._emit(f"ld{TAB}{x},{v}")
+            else:
+                self._load_u32_into(x, o)
+        self._loaded_base.pop(x, None)
+
+    def _cadre_unaire(self, q: Quad) -> bool:
+        if q.op not in ("UMINUS", "~") or not self._champ_cadre(q.a1) or q.re is None or q.re.kind != OperandKind.TEMP \
+                or self._coupe("V2_NO_CADRE_UNAIRE"):
+            return False
+        n = 1 if self._is_byte(q.re) else (self._type_size(self._op_type(q.re)) or 2)
+        n1 = self._deref_value_size(q.a1) or 2
+        rd = self.reg(q.re); src = self._deref_addr(q.a1.base)
+        spill = rd is None and q.re.raw in self._spill_off
+        if spill:
+            rd = self._XLOW16[self._x_travail_cadre(q, src)]
+        rd = self._XLOW16.get(rd, rd)
+        if rd not in self._BYTE_REG or rd not in self._X_OF or n not in (1, 2, 4) or n == 4 and self._r16_habite(rd, q):
+            return False
+        x = self._X_OF[rd]; r = {1: self._BYTE_REG[rd], 2: rd, 4: x}
+        e = "exts" if self._signed_op(q.a1) else "extz"
+        self._emit(f"ld{TAB}{r[min(n, n1)]},{src}")
+        if n1 == 1 and n > 1:
+            self._emit(f"{e}{TAB}{rd}")
+        if n1 < 4 and n == 4:
+            self._emit(f"{e}{TAB}{x}")
+        if n == 4:
+            self._emit(f"cpl{TAB}{rd}")
+            self._emit(f"cpl{TAB}Q{rd}")
+            if q.op == "UMINUS":
+                self._emit(f"inc{TAB}0x1,{x}")
+            if not spill:
+                self._ptr_reg[q.re.raw] = x
+                self._loaded_base[x] = q.re.raw
+                self._noter_tenu(x, q.re.raw)
+            else:
+                self._loaded_base.pop(x, None)
+        else:
+            self._emit(f"{'neg' if q.op == 'UMINUS' else 'cpl'}{TAB}{r[n]}")
+        if spill:
+            self._emit(f"ld{TAB}(XSP+0x{self._spill_off[q.re.raw] + self._arg_depth:x}),{r[n]}")
+        self._flags_reg = None
+        return True
+
+    def _cadre_alu32(self, q: Quad) -> bool:
+        imm = tuple(k for k in OperandKind if k.name.startswith("IMM"))
+        if self._coupe("V2_NO_CADRE_ALU32") or q.a1 is None or q.a2 is None:
+            return False
+        if q.op in ("+=", "-=", "&=", "|=", "^="):
+            mn = _ALU_REG[q.op[0]]
+            if self._champ_cadre(q.a1) and self._deref_value_size(q.a1) == 4 \
+                    and (q.a2.kind != OperandKind.DEREF or self._champ_cadre(q.a2)):
+                dst = self._deref_addr(q.a1.base)
+                x = self._x_travail_cadre(q, dst)
+                self._x_depuis(x, q.a2)
+                self._emit(f"{mn}{TAB}{dst},{x}")
+                self._flags_reg = None
+                return True
+            if self._champ_cadre(q.a2) and q.a1.kind in (OperandKind.LOCAL, OperandKind.TEMP):
+                n1 = self._type_size(self._op_type(q.a1)) or 2; n2 = self._deref_value_size(q.a2) or 2
+                if n1 != 4:
+                    return False
+                src = self._deref_addr(q.a2.base)
+                r = self._x_ou_vit(q.a1)
+                if n2 == 4 and r in self._XLOW16:
+                    self._emit(f"{mn}{TAB}{r},{src}")
+                else:
+                    if r is None and self._spill_off.get(q.a1.raw) is None:
+                        raise SelectError(f"compose 32 bits de cadre sans destination: {q!r}")
+                    x = self._x_travail_cadre(q, src)
+                    self._x_depuis(x, q.a2)
+                    self._emit(f"{mn}{TAB}" + (r if r in self._XLOW16 else f"(XSP+0x{self._spill_off[q.a1.raw] + self._arg_depth:x})") + f",{x}")
+                self._flags_reg = None
+                return True
+            return False
+        if q.op not in _ALU_REG or q.re is None or q.re.kind != OperandKind.TEMP or self._is_ptr_type(self._op_type(q.re)) \
+                or self._type_size(self._op_type(q.re)) != 4 or not (self._champ_cadre(q.a1) or self._champ_cadre(q.a2)):
+            return False
+        g, d = q.a1, q.a2
+        if any(o.kind == OperandKind.DEREF and not self._champ_cadre(o) for o in (g, d)):
+            return False
+        if q.op != "-" and (g.kind in imm or not self._champ_cadre(g) and self._champ_cadre(d) and self._deref_value_size(d) != 4):
+            g, d = d, g
+        spill = q.re.raw in self._spill_off and self.reg(q.re) is None
+        rd = self.reg(q.re)
+        rd = self._X_OF.get(rd, rd)
+        if spill:
+            if self._spill_slot_size(q.re.raw) < 4:
+                raise SelectError(f"ALU 32 bits de cadre, case de 2 octets: {q!r}")
+            rd = self._x_travail_cadre(q, "".join(self._deref_addr(o.base) + " " for o in (g, d) if o.kind == OperandKind.DEREF))
+        elif rd not in self._XLOW16 or self._r16_habite(self._XLOW16[rd], q):
+            raise SelectError(f"ALU 32 bits de cadre sans accumulateur: {q!r}")
+        bk = self._banque_r16(self._XLOW16[rd])
+
+        def _touche(o):
+            if o.kind == OperandKind.DEREF:
+                return bk in {self._banque_r16(x) for x in re.findall(r"X(?:WA|BC|DE|HL|IX|IY|IZ)|WA|BC|DE|HL|IX|IY", self._deref_addr(o.base))}
+            return any(x and self._banque_r16(x) == bk for x in (self.reg(o) if o.kind not in imm else None, self._ptr_reg.get(o.raw)))
+        if d.kind not in imm and _touche(d):
+            if q.op == "-" or _touche(g):
+                raise SelectError(f"ALU 32 bits de cadre, operande dans l'accumulateur: {q!r}")
+            g, d = d, g
+        self._x_depuis(rd, g)
+        mn = _ALU_REG[q.op]
+        if d.kind in imm:
+            v = (d.index or 0) & 0xFFFFFFFF
+            if q.op in ("+", "-") and 1 <= v <= 8 and not self._next_uses_flag_of(q):
+                self._emit(f"{'inc' if q.op == '+' else 'dec'}{TAB}0x{v:x},{rd}")
+            else:
+                self._emit(f"{mn}{TAB}{rd},0x{v:x}")
+        elif self._champ_cadre(d) and self._deref_value_size(d) == 4:
+            self._emit(f"{mn}{TAB}{rd},{self._deref_addr(d.base)}")
+        else:
+            x = self._x_travail_cadre(q, rd)
+            self._x_depuis(x, d)
+            self._emit(f"{mn}{TAB}{rd},{x}")
+        if spill:
+            self._emit(f"ld{TAB}(XSP+0x{self._spill_off[q.re.raw] + self._arg_depth:x}),{rd}")
+        self._ptr_reg[q.re.raw] = rd
+        self._loaded_base[rd] = q.re.raw
+        self._noter_tenu(rd, q.re.raw)
+        self._flags_reg = None
+        return True
+
+    def _cadre_lire_largeur(self, q: Quad, w: str, src: str):
+        self._cadre_lu = False
+        ld, ls = self._deref_value_size(q.a1), self._deref_value_size(q.a2)
+        if ld not in (1, 2, 4) or ls not in (1, 2, 4) or (ld == ls and ld < 4) or w not in self._X_OF \
+                or self._coupe("V2_NO_CADRE_COPIE_LARGEUR"):
+            return None
+        if ld == 4:
+            w = self._XLOW16[self._x_travail_cadre(q, src + self._deref_addr(q.a1.base))]
+        f = {1: self._BYTE_REG[w], 2: w, 4: self._X_OF[w]}
+        e = "exts" if self._signed_op(q.a2) else "extz"
+        self._emit(f"ld{TAB}{f[min(ld, ls)]},{src}")
+        if ls == 1 and ld > 1:
+            self._emit(f"{e}{TAB}{w}")
+        if ls < 4 and ld == 4:
+            self._emit(f"{e}{TAB}{f[4]}")
+        self._loaded_base.pop(f[4], None)
+        self._cadre_lu = True
+        return f[ld]
+
     def _emit_frame_quad(self, q: Quad) -> None:
         imm = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW)
         if self._cadre_en_a2(q):
             import copy
             q = copy.copy(q)
             q.a1, q.a2 = q.a2, q.a1
+        if self._cadre_alu32(q) or self._cadre_unaire(q):
+            return
         if q.op == "ADDR":
             if q.a1.kind == OperandKind.DEREF and q.a1.base is not None \
                     and q.a1.base.raw in self._frame_addr:
@@ -12964,6 +14598,10 @@ class InstrSelector:
                 and q.a2.raw in self._frame_addr \
                 and (q.a1.kind == OperandKind.TEMP
                      or self._coupe("V2_NO_CADRE_COPIE_TEMP_SEUL")):
+            if q.a1.kind == OperandKind.TEMP and self._temp_multi_def(q.a1.raw) \
+                    and not self._coupe("V2_NO_JONCTION_ADRESSE_CADRE"):
+                self._jonction_adresse_cadre(q)
+                return
             self._frame_addr[q.a1.raw] = self._frame_addr[q.a2.raw]
             return
         if q.op in ("+=", "-=") and q.a1.kind == OperandKind.DEREF \
@@ -12987,9 +14625,36 @@ class InstrSelector:
             addr = self._deref_addr(q.a1.base)
             byte = self._operand_is_byte(q.a1) \
                 or self._type_size(self._op_type(q.a2)) == 1
+            _ld = self._deref_value_size(q.a1) or 0
+            _dr = q.a2.kind == OperandKind.DEREF and q.a2.base is not None
+            _ls = (self._deref_value_size(q.a2) if _dr else self._type_size(self._op_type(q.a2))) or 0
+            if q.a2.kind not in imm and _ld in (2, 4) and (_ls == 1 or _dr and _ld == 4 and _ls in (2, 4)) \
+                    and not self._coupe("V2_NO_CADRE_OCTET_ELARGI"):
+                _rp = self.reg(q.a2) if q.a2.kind == OperandKind.TEMP else None
+                if _ld == 2 and _rp in ("WA", "BC", "DE", "HL") and self._produit_d_octets(q.a2.raw) \
+                        and self._signed_op(q.a1) == self._signed_op(q.a2) \
+                        and not self._coupe("V2_NO_PRODUIT_OCTETS_CADRE"):
+                    self._emit(f"ld{TAB}{addr},{_rp}")
+                    self._flags_reg = None
+                    return
+                _rs = {1: "A", 2: "WA", 4: "XWA"}[_ls]
+                if _dr:
+                    self._emit(f"ld{TAB}{_rs},{self._deref_addr(q.a2.base)}")
+                else:
+                    self._load_src_into("A", q.a2)
+                _e = "exts" if self._signed_op(q.a2) else "extz"
+                if _ls == 1:
+                    self._emit(f"{_e}{TAB}WA")
+                if _ld == 4 and _ls < 4:
+                    self._emit(f"{_e}{TAB}XWA")
+                self._loaded_base.pop("XWA", None)
+                self._emit(f"ld{TAB}{addr},{'XWA' if _ld == 4 else 'WA'}")
+                self._flags_reg = None
+                return
             if not byte and not _genv("V2_NO_CHAMP_CADRE_32") \
                     and ((self._deref_value_size(q.a1) or 0) >= 4
-                         or (self._type_size(self._op_type(q.a2)) or 0) >= 4) \
+                         or (self._type_size(self._op_type(q.a2)) or 0) >= 4
+                         and (_ld != 2 or self._coupe("V2_NO_CADRE_COPIE_LARGEUR"))) \
                     and q.a2.kind != OperandKind.DEREF:
                 if q.a2.kind == OperandKind.TEMP and q.a2.raw in self._frame_addr \
                         and not self._coupe("V2_NO_CADRE_COPIE_TEMP_SEUL"):
@@ -13034,8 +14699,9 @@ class InstrSelector:
                                                        src + dst)
                       if x in self._XLOWS)
             w = self._safe_scratch(evite=_ev, q=q)
-            r = self._BYTE_REG[w] if byte else w
-            self._emit(f"ld{TAB}{r},{src}")
+            r = self._cadre_lire_largeur(q, w, src) or (self._BYTE_REG[w] if byte else w)
+            if r in (w, self._BYTE_REG[w]) and not self._cadre_lu:
+                self._emit(f"ld{TAB}{r},{src}")
             self._emit(f"ld{TAB}{dst},{r}")
             self._flags_reg = None
             return
@@ -13079,6 +14745,11 @@ class InstrSelector:
             r = self._BYTE_REG[w] if byte else w
             mn = {"+=": "add", "-=": "sub", "&=": "and",
                   "|=": "or", "^=": "xor"}[q.op]
+            _r = self._cadre_lire_largeur(q, w, src)
+            if _r:
+                self._emit(f"{mn}{TAB}{dst},{_r}")
+                self._flags_reg = None
+                return
             if src_octet and not dst_octet:
                 etend = "exts" if self._signed_op(q.a2) else "extz"
                 self._emit(f"ld{TAB}{self._BYTE_REG[w]},{src}")
@@ -13095,6 +14766,13 @@ class InstrSelector:
                 and q.a1.base.raw in self._frame_addr \
                 and q.a2.kind in imm:
             rd = self.reg(q.re)
+            _xp = self._ptr_reg.get(q.re.raw)
+            if _xp in self._XLOWS and (self._deref_value_size(q.a1) or 0) == 4 \
+                    and not self._coupe("V2_NO_POINTEUR_DE_CADRE_CHAINE"):
+                rd = _xp
+                self._loaded_base[_xp] = q.re.raw
+            else:
+                _xp = None
             if rd is not None:
                 byte = self._operand_is_byte(q.a1) or self._is_byte(q.re)
                 reg = self._BYTE_REG.get(rd, rd) if byte else rd
@@ -13111,6 +14789,9 @@ class InstrSelector:
                           "|": "or", "^": "xor"}[q.op]
                     self._emit(f"{mn}{TAB}{reg},0x{v:x}")
                     self._flags_reg = reg
+                if _xp is not None:
+                    self._loaded_base[_xp] = q.re.raw
+                    self._noter_tenu(_xp, q.re.raw)
                 return
         if q.op in ("+=", "-=", "&=", "|=", "^=") \
                 and q.a2.kind == OperandKind.DEREF and q.a2.base is not None \
@@ -13133,6 +14814,9 @@ class InstrSelector:
                                   OperandKind.RETREG):
             addr = self._deref_addr(q.a2.base)
             byte = self._operand_is_byte(q.a2)
+            _td1 = self._type_size(self._op_type(q.a1))
+            if q.a1.kind == OperandKind.RETREG and q.re is not None and not self._coupe("V2_NO_RETOUR_CADRE_LARGEUR"):
+                _td1 = self._type_size(self._op_type(q.re)) or _td1
             _spill_dst = (self.reg(q.a1) is None
                           and (q.a1.kind == OperandKind.TEMP
                                or (q.a1.kind == OperandKind.LOCAL
@@ -13140,7 +14824,7 @@ class InstrSelector:
                                        "V2_NO_SPILL_DST_LOCAL")))
                           and q.a1.raw in self._spill_off
                           and q.a1.raw not in self._ptr_reg)
-            _large = (self._type_size(self._op_type(q.a1)) or 1) >= 2 \
+            _large = (_td1 or 1) >= 2 \
                 and not _genv("V2_NO_SPILL_DST_OCTET_ETENDU")
             _octet = byte and not _large
             dr = self.reg(q.a1) or ("L" if _octet else "HL")
@@ -13155,9 +14839,9 @@ class InstrSelector:
             if byte and dr in self._XLOW16 and not self._coupe("V2_NO_CHAMP_OCTET_VERS_X"):
                 dr = self._XLOW16[dr]
             if byte and dr in self._BYTE_REG \
-                    and (self._type_size(self._op_type(q.a1)) or 1) >= 2 \
+                    and (_td1 or 1) >= 2 \
                     and not _genv("V2_NO_CHAMP_OCTET_ETENDU"):
-                _ext_apres = (dr, (self._type_size(self._op_type(q.a1)) or 2) >= 4)
+                _ext_apres = (dr, (_td1 or 2) >= 4)
             if byte and dr in self._BYTE_REG:
                 dr = self._BYTE_REG[dr]
             if _ext_apres is not None:
@@ -13174,7 +14858,7 @@ class InstrSelector:
                         self._spill_off[q.a1.raw] + self._arg_depth,
                         self._X_OF.get(_r16, _r16) if _x32 else _r16)
                 return
-            elif not byte and (self._type_size(self._op_type(q.a1)) or 2) >= 4 \
+            elif not byte and (_td1 or 2) >= 4 \
                     and (self._deref_value_size(q.a2) or 2) >= 4:
                 _dr16 = dr
                 dr = self._X_OF.get(dr, dr)
@@ -13200,7 +14884,7 @@ class InstrSelector:
                         self._spill_off[q.a1.raw] + self._arg_depth, dr)
                 return
             elif not byte and dr in self._X_OF \
-                    and (self._type_size(self._op_type(q.a1)) or 2) >= 4 \
+                    and (_td1 or 2) >= 4 \
                     and (self._deref_value_size(q.a2) or 4) <= 2 \
                     and not self._coupe("V2_NO_CHAMP16_VERS_32"):
                 self._emit(f"ld{TAB}{dr},{addr}")
@@ -13301,6 +14985,8 @@ class InstrSelector:
         if q.op in ("<<", ">>") and q.a1.kind == OperandKind.DEREF \
                 and q.a1.base is not None and q.re is not None \
                 and q.a2.kind in imm \
+                and not (self._deref_value_size(q.a1) == 4
+                         and not self._coupe("V2_NO_DECALAGE_CADRE_32")) \
                 and not self._coupe("V2_NO_DECALAGE_DEREF_CADRE"):
             byte = self._operand_is_byte(q.a1)
             rd = self.reg(q.re)
@@ -13317,7 +15003,7 @@ class InstrSelector:
                 self._emit(f"ld{TAB}{tgt},{self._deref_addr(q.a1.base)}")
                 if not byte and self._is_byte(q.re) is False \
                         and self._deref_value_size(q.a1) == 1:
-                    self._emit(f"extz{TAB}{rd}")
+                    self._emit(f"{'exts' if self._signed_op(q.a1) and not self._coupe('V2_NO_DECALAGE_CADRE_32') else 'extz'}{TAB}{rd}")
                 n = (q.a2.index or 0) & 0x1F
                 if n:
                     if q.op == "<<":
@@ -13478,6 +15164,10 @@ class InstrSelector:
                 self._emit(f"{mn}{TAB}{dst},{r}")
             self._flags_reg = None
             return
+        if q.op in ("<<", ">>") and q.a2 is not None and q.a2.kind == OperandKind.DEREF \
+                and not self._coupe("V2_NO_DECALAGE_COMPTE_CADRE"):
+            self._emit_shift(q)
+            return
         raise SelectError(f"frame quad non géré: {q!r}")
 
     def _emit_ptr_quad(self, q: Quad) -> None:
@@ -13518,6 +15208,14 @@ class InstrSelector:
                     OperandKind.IMM_U, OperandKind.IMM_RAW) else None
                 if _m in ("WA", None) or _m in _regs_adr:
                     _m = self._safe_scratch(evite=("WA", "XWA") + _regs_adr)
+                    if _m in self._BYTE_REG and self._r16_habite(_m, q) and not self._coupe("V2_NO_MUL_COMPOSE_BROUILLON"):
+                        self._load_src_into("A" if _oct else "WA", q.a2)
+                        self._emit(f"mul{TAB}{'WA' if _oct else 'XWA'},{_addr}")
+                        self._emit(f"ld{TAB}{_addr},{'A' if _oct else 'WA'}")
+                        self._loaded_base.pop("XWA", None)
+                        getattr(self, "_x_tenu", {}).pop("XWA", None)
+                        self._flags_reg = None
+                        return
                     if _m == "WA" or _m not in self._BYTE_REG:
                         _m = None
                     elif _oct:
@@ -13538,6 +15236,34 @@ class InstrSelector:
                     self._flags_reg = None
                     return
         if q.op in _ALU_REG and q.re is not None and self._is_byte(q.re):
+            _detour_aw = None
+            _ra = self._banque_r16(self.reg(q.re) or "") if q.re.raw not in self._temp_override else None
+            _pa = self._pos_of_item.get(id(q))
+            if _ra and _pa is not None and not self._coupe("V2_NO_OCTET_CHAINE_ALLOC_HABITE"):
+                _xa = self._X_OF.get(_ra)
+                _occ = [v for v, x in self._ptr_reg.items()
+                        if x == _xa and v != q.re.raw and v not in self._frame_addr
+                        and (iv := self.fl.intervals.get(v)) is not None and iv.start < _pa < iv.end]
+                if _occ:
+                    _xr = self._ptr_reg.get(q.re.raw)
+                    _lo = self._XLOWS.get(_xr) if _xr else None
+                    if _lo in self._BYTE_REG and _lo != _ra:
+                        _lies_aw = [o for o in (q.a1, q.a2) if o is not None and o.kind == OperandKind.TEMP
+                                    and self._banque_r16(self.reg(o) or "") == _lo]
+                        if not _lies_aw:
+                            _detour_aw = _lo
+                    elif not _xr:
+                        self._abriter_base_vivante(_xa, q)
+                elif not self._coupe("V2_NO_OCTET_CHAINE_BASE_PARAM") and any(
+                        x == _xa and (iv := self.fl.intervals.get(v)) is not None and iv.start < _pa < iv.end
+                        for v, x in getattr(self, "_param_base_reg", {}).items()):
+                    _lo = self._XLOWS.get(self._ptr_reg.get(q.re.raw))
+                    if _lo in self._BYTE_REG and _lo != _ra and not (
+                            q.a2 is not None and q.a2.kind == OperandKind.TEMP
+                            and self._banque_r16(self.reg(q.a2) or "") == _lo):
+                        _detour_aw = _lo
+            if _detour_aw:
+                self._temp_override[q.re.raw] = _detour_aw
             self._emit_binop(q)
             _xr = self._ptr_reg.get(q.re.raw)
             if _xr and _xr.startswith("X"):
@@ -13561,11 +15287,27 @@ class InstrSelector:
             if not byte and self._operand_is_u32(q.a1) \
                     and not _genv("V2_NO_RMW_DEREF_32"):
                 reg = "XWA"
-            self._emit(f"ld{TAB}{reg},{self._deref_addr(q.a2.base)}")
+            _ad2, _ad1, _sauve = self._deref_addr(q.a2.base), None, None
+            if self._ptr_reg.get(q.a1.base.raw) == "XWA" and not self._coupe("V2_NO_RMW_DEREF_SCRATCH"):
+                _ad1 = self._deref_addr(q.a1.base)
+                if "XWA" in _ad1:
+                    _l = [r for r in ("BC", "DE", "HL") if self._X_OF[r] not in _ad1]
+                    _s = next((r for r in _l if self._X_OF[r] not in _ad2 and not self._r16_habite(r, q)
+                               and self._r16_libre_ici(q, r)), None)
+                    if _s is None:
+                        _s = next((r for r in _l if "XSP" not in _ad1 + _ad2), None)
+                        if _s is None:
+                            raise SelectError(f"composé mémoire à mémoire sans scratch : {q!r}")
+                        _sauve = self._X_OF[_s]
+                        self._emit(f"push{TAB}{_sauve}")
+                    reg = self._BYTE_REG[_s] if byte else self._X_OF[_s] if reg == "XWA" else _s
+            self._emit(f"ld{TAB}{reg},{_ad2}")
             mnem = {"&=": "and", "|=": "or", "^=": "xor"}[q.op]
             if byte:
                 mnem += "b"
-            self._emit(f"{mnem}{TAB}{self._deref_addr(q.a1.base)},{reg}")
+            self._emit(f"{mnem}{TAB}{_ad1 or self._deref_addr(q.a1.base)},{reg}")
+            if _sauve:
+                self._emit(f"pop{TAB}{_sauve}")
             self._flags_reg = None
             return
         if q.op in ("&=", "|=", "^=") and q.a1.kind == OperandKind.DEREF \
@@ -13586,6 +15328,7 @@ class InstrSelector:
                     raise SelectError(f"composé : base spillée sans X-reg libre : {q!r}")
                 self._emit(f"ld{TAB}{_xb},(XSP+0x{self._spill_off[_bs.raw] + self._arg_depth:x})")
                 addr = f"({_xb})"
+            _abri_m = None
             if reg is None and not self._coupe("V2_NO_COMPOSE_MASQUE_SANS_REG"):
                 _adr16 = {self._XLOWS.get(t, t) for t in re.findall(r"X?[A-Z]{2,3}", addr)}
                 _xp = self._x_prouve(q.a2)
@@ -13596,6 +15339,11 @@ class InstrSelector:
                         evite=tuple(_adr16), q=q)
                     if _w in _adr16 or _w not in self._BYTE_REG:
                         raise SelectError(f"masque sans scratch: {q!r}")
+                    if self._r16_habite(_w, q) and "XSP" not in addr \
+                            and not self._coupe("V2_NO_MASQUE_CASE_ABRITE"):
+                        _abri_m = self._X_OF[_w]
+                        self._emit(f"push{TAB}{_abri_m}")
+                        self._arg_depth += 4
                     if self._operand_is_u32(q.a1):
                         self._load_u32_into(self._X_OF[_w], q.a2)
                     else:
@@ -13610,6 +15358,9 @@ class InstrSelector:
             if byte:
                 mnem += "b"
             self._emit(f"{mnem}{TAB}{addr},{reg}")
+            if _abri_m:
+                self._emit(f"pop{TAB}{_abri_m}")
+                self._arg_depth -= 4
             self._flags_reg = None
             return
         _masque_32 = q.op in ("&=", "|=", "^=") \
@@ -13878,6 +15629,34 @@ class InstrSelector:
                     _ev = tuple(set(_ev) | _ch)
                 dr = self._safe_scratch(evite=_ev, q=q)
                 _sz = self._type_size(self._op_type(q.re)) or 2
+                if self._r16_habite_reel(dr, q) \
+                        and not self._coupe("V2_NO_ALU_DEREF_SPILL_BASE_MEURT"):
+                    _b, _pq = q.a1.base, self._pos_of_item.get(id(q))
+                    _ivb = self.fl.intervals.get(_b.raw)
+                    _xa = {x for x in re.findall(r"X[A-Z]{2}", addr) if x in self._XLOWS}
+                    _cand = []
+                    if len(_xa) == 1 and _b.kind == OperandKind.TEMP and _ivb is not None \
+                            and _pq is not None and _ivb.end <= _pq \
+                            and q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU,
+                                              OperandKind.IMM_L, OperandKind.IMM_RAW):
+                        _l = self._XLOWS[next(iter(_xa))]
+                        if _sz > 1 or _l in self._BYTE_REG:
+                            _cand.append(_l)
+                    if _sz > 1:
+                        _cand += [r for r in ("IX", "IY", "IZ") if r not in _ev and self._ixyz_libre(r)]
+                    _r = next((r for r in _cand if not self._r16_habite_reel(r, q)), None)
+                    if _r is not None:
+                        dr = _r
+                    elif "XSP" not in addr and self._X_OF.get(dr, dr) not in addr \
+                            and self._banque_r16(dr) not in {
+                                self._banque_r16(x) for x in (self.reg(q.a2), self._ptr_reg.get(q.a2.raw))
+                                if x is not None} \
+                            and id(q) not in getattr(self, "_pop_apres", {}) \
+                            and not self._coupe("V2_NO_ALU_DEREF_SPILL_ABRI"):
+                        _xab = self._X_OF.get(dr, dr)
+                        self._emit(f"push{TAB}{_xab}")
+                        self._arg_depth += 4
+                        self.__dict__.setdefault("_pop_apres", {})[id(q)] = _xab
                 if _sz == 4:
                     dr = self._X_OF.get(dr, dr)
                 _st = (dr if _sz == 4
@@ -13915,6 +15694,7 @@ class InstrSelector:
                     self._emit(f"{_ALU_REG[q.op]}{TAB}{xr},"
                                f"0x{(q.a2.index or 0) & 0xFFFFFFFF:x}")
                     if q.re is not None and q.re.kind == OperandKind.TEMP \
+                            and getattr(self, "_pop_apres", {}).get(id(q)) != xr \
                             and not self._coupe("V2_NO_ALU_DEREF_32_IMM_NOTE"):
                         self._loaded_base[xr] = q.re.raw
                         self._noter_tenu(xr, q.re.raw)
@@ -13933,11 +15713,18 @@ class InstrSelector:
                 if xb is None or xb == xr or xb in addr:
                     _ev = tuple(self._XLOWS[x] for x in re.findall(r"X[A-Z]{2}", addr)
                                 if x in self._XLOWS) + (dr,)
+                    if dr in self._XLOWS and not self._coupe("V2_NO_ALU_DEREF_32_EVITE_X"):
+                        _ev += (self._XLOWS[dr],)
                     if not self._coupe("V2_NO_ALU_DEREF_32_SCRATCH_CHAINE"):
                         _ev += tuple(self._XLOWS[x] for x in self._XLOWS
                                      if self._chaine_vivante_dans(x, q))
                     _w = self._safe_scratch(evite=_ev, q=q)
                     xb = self._X_OF.get(_w, "XWA")
+                    if q.a2.kind in (OperandKind.TEMP, OperandKind.LOCAL) and q.a2.raw in self._spill_off \
+                            and (self._type_size(self._op_type(q.a2)) or 2) == 4 \
+                            and self._r16_habite_reel(_w, q) \
+                            and not self._coupe("V2_NO_ALU_DEREF_32_CASE"):
+                        xb = f"(XSP+0x{self._spill_off[q.a2.raw] + self._arg_depth:x})"
                     if q.a2.kind == OperandKind.DEREF and q.a2.base is not None \
                             and (self._deref_value_size(q.a2) or 2) >= 4 \
                             and self._scratch_habite(_w, q.re.raw if q.re is not None else "") \
@@ -13968,6 +15755,8 @@ class InstrSelector:
             reg = self._BYTE_REG.get(dr, dr) if byte else dr
             b = self._mem_or_reg(q.a2, byte)
             if b == reg and not _genv("V2_NO_ALU_DEREF_MEME_REG"):
+                if not byte and self._is_byte(q.a2) and not self._coupe("V2_NO_ALU_DEREF_A2_OCTET"):
+                    self._emit(f"{'exts' if self._signed_op(q.a2) else 'extz'}{TAB}{reg}")
                 if q.op != "-":
                     self._emit(f"{_ALU_REG[q.op]}{TAB}{reg},{addr}")
                 else:
@@ -14361,6 +16150,7 @@ class InstrSelector:
                                 and it.a1.kind == OperandKind.TEMP \
                                 and it.a2.kind == OperandKind.TEMP \
                                 and it.a2.raw == q.re.raw \
+                                and it.a1.raw not in getattr(self, "_jonctions_cadre", ()) \
                                 and self._ptr_reg.get(it.a1.raw) is not None:
                             self._ptr_reg[it.a1.raw] = xreg
             _tenu = self._loaded_base.get(xreg)
@@ -14427,13 +16217,18 @@ class InstrSelector:
                             if _off is not None and _tenu not in getattr(
                                     self, "_frame_temp_off", {}):
                                 self._emit(f"ld{TAB}(XSP+0x"
-                                           f"{_off + self._arg_depth:x}),{xreg}")
+                                           f"{_off + self._arg_depth:x}),{self._x_a_la_case(_tenu, xreg)}")
                                 self._ptr_reg.pop(_tenu, None)
                                 _fait = True
                                 break
                             if _op_dans_dx:
                                 if getattr(self, "_precopie_en_pile", None):
                                     raise SelectError("pré-copie en pile déjà ouverte")
+                                if not self._coupe("V2_NO_PRECOPIE_PILE_MEME_BLOC") \
+                                        and not any(_pos_q <= _iv_occ.end <= max(
+                                            (self._pos_of_item.get(id(_i), -1) for _i in _bb.items), default=-1)
+                                            for _bb in self.cfg.blocks if any(_i is q for _i in _bb.items)):
+                                    raise SelectError(f"pré-copie en pile à cheval sur deux blocs : {_tenu}")
                                 self._emit(f"push{TAB}{xreg}")
                                 self._arg_depth += 4
                                 self._precopie_en_pile = (_tenu, _dx, _iv_occ.end,
@@ -14441,6 +16236,18 @@ class InstrSelector:
                                 self._pre_copie.add(_dst.raw)
                                 _fait = True
                                 break
+                        if _dx and _dx != xreg and not _deja \
+                                and not self._coupe("V2_NO_PRECOPIE_TENU_PROUVE") \
+                                and any(x == _dx for _, x in self._tenus_en_vie(q)):
+                            _fait = True
+                            break
+                        if _dx and _dx != xreg and not _deja and _dst.raw not in self._pre_copie \
+                                and not self._coupe("V2_NO_PRECOPIE_LOGE_VIVANT") \
+                                and (_loge := self._loge_vivant(_dx, q, (_tenu, _dst.raw))) is not None:
+                            if self._vivant_apres(q, _tenu) is False and self._vivant_apres(q, _dst.raw) is False:
+                                _fait = True
+                                break
+                            raise SelectError(f"pré-copie : {_loge} vit dans {_dx}")
                         if _dx and _dx != xreg and not _deja \
                                 and _dst.raw not in self._pre_copie:
                             self._emit(f"ld{TAB}{_dx},{xreg}")
@@ -14473,6 +16280,24 @@ class InstrSelector:
                         self._emit(f"ld{TAB}{_neuf},{xreg}")
                         self._ptr_reg[_tenu] = _neuf
                         self._loaded_base[_neuf] = _tenu
+            _pq_ap = self._pos_of_item.get(id(q))
+            if _pq_ap is not None and xreg in self._XLOWS \
+                    and not (getattr(self, "_gc_flag", False)
+                             and not getattr(self, "_spill_idiome", True)) \
+                    and not self._coupe("V2_NO_ADDR_PARAM_PROMU"):
+                _lies_ap = {o.raw for o in (q.a1, q.a2, q.re) if o is not None}
+                for _p_ap, _r_ap in self.alloc.promoted_params.items():
+                    _iv_ap = self.fl.intervals.get(_p_ap)
+                    if _p_ap not in _lies_ap and _iv_ap is not None \
+                            and _iv_ap.start <= _pq_ap < _iv_ap.end \
+                            and self._banque_r16(_r_ap) == self._banque_r16(self._XLOWS[xreg]):
+                        raise SelectError(f"base ADDR sur un paramètre promu vivant: {q!r}")
+            if self._chaine_bloc_anterieur(xreg, q) is not None and q.re is not None \
+                    and self._ptr_reg.get(q.re.raw) == xreg:
+                _nx = self._x_libre_sur_vie(q, {self._XLOWS.get(xreg)})
+                if _nx is not None:
+                    xreg = _nx
+                    self._ptr_reg[q.re.raw] = _nx
             self._abriter_base_vivante(xreg, q)
             mnem = "ld" if used_in_add else "lda"
             if q.a1.name is None and q.a1.kind == OperandKind.DEREF \
@@ -14537,9 +16362,13 @@ class InstrSelector:
                     self._deref_addr(q.a2.base).strip("()"), sz, q)
                 return
             spill_x = None
+            _dp303 = 0
             if self._scratch_hosts_live_vreg(w, q):
                 spill_x = self._X_OF.get(w, "X" + w)
                 self._emit(f"push{TAB}{spill_x}")
+                if not self._coupe("V2_NO_COPIE_MEM_PUSH_COMPTE"):
+                    _dp303 = 4
+                    self._arg_depth += 4
             if sz >= 4:
                 r = self._X_OF.get(w, "X" + w)
             elif sz >= 2:
@@ -14559,7 +16388,23 @@ class InstrSelector:
                     self._emit(f"{_ext}{TAB}{r}")
             else:
                 self._emit(f"ld{TAB}{r},{self._deref_addr(q.a2.base)}")
-            self._emit(f"ld{TAB}{self._deref_addr(q.a1.base)},{r}")
+            _adst = self._deref_addr(q.a1.base)
+            _bs, _xpris = q.a1.base, None
+            if _adst == "(None)" and _bs.kind == OperandKind.TEMP and _bs.raw in self._spill_off \
+                    and not self._coupe("V2_NO_COPIE_MEM_BASE_SPILLEE"):
+                _cx = [x for x in ("XDE", "XBC", "XHL", "XWA") if self._XLOW16[x] != w]
+                _xb = next((x for x in _cx if not self._chaine_vivante_dans(x, q)
+                            and not self._r16_habite(self._XLOW16[x], q)), None)
+                if _xb is None:
+                    _xb = _xpris = _cx[0]
+                    self._emit(f"push{TAB}{_xb}")
+                    self._arg_depth += 4
+                self._emit(f"ld{TAB}{_xb},(XSP+0x{self._spill_off[_bs.raw] + self._arg_depth:x})")
+                _adst = f"({_xb})"
+            self._emit(f"ld{TAB}{_adst},{r}")
+            if _xpris:
+                self._arg_depth -= 4
+                self._emit(f"pop{TAB}{_xpris}")
             if _xsrc is not None:
                 self._loaded_base.pop(_xsrc, None)
             _rr = self.reg(q.re) if q.re is not None else None
@@ -14572,6 +16417,7 @@ class InstrSelector:
                 _rr = self._X_OF[_rr]
             if _rr is not None and _rr != r:
                 self._ld_ajuste(_rr, r, False)
+            self._arg_depth -= _dp303
             if spill_x is not None:
                 self._emit(f"pop{TAB}{spill_x}")
             self._flags_reg = None
@@ -14585,6 +16431,9 @@ class InstrSelector:
             pointee = self.mod.ptr_types.get(
                 pt, pt - 16 if pt and 17 <= pt <= 25 else pt)
             src_sz = self._type_size(self._resolve_type(pointee)) or 2
+            if xreg in self._XLOWS and not self._coupe("V2_NO_LECTURE_CHAINE_ABRI") \
+                    and self._chaine_vivante_dans(xreg, q):
+                self._abriter_base_vivante(xreg, q)
             if src_sz >= 4:
                 self._emit(f"ld{TAB}{xreg},{addr}")
             else:
@@ -14876,6 +16725,9 @@ class InstrSelector:
                 _sauve = (self._BYTE_REG[_sauve16] if _bits <= 8
                           else _sauve16)
                 _val_sz = self._type_size(self._op_type(q.a2)) or 1
+                if _val_sz == 1 and _bits > 8 and q.a2.kind == OperandKind.TEMP and self._produit_d_octets(q.a2.raw) \
+                        and not self._coupe("V2_NO_PRODUIT_CHAMP_DE_BITS"):
+                    _val_sz = 2
                 _abri = self._bf_abri_wa(q, addr)
                 if _abri:
                     self._emit(f"push{TAB}XWA")
@@ -14888,7 +16740,9 @@ class InstrSelector:
                         self._emit(f"sll{TAB}0x{_pos:x},A")
                     self._emit(f"ld{TAB}{_sauve},A")
                 else:
-                    if _val_sz >= 2:
+                    if _val_sz == 2 and self._operand_is_byte(q.a2) and self.reg(q.a2) in self._BYTE_REG:
+                        self._emit(f"ld{TAB}{_sauve16},{self.reg(q.a2)}")
+                    elif _val_sz >= 2:
                         self._load_src_into(_sauve16, q.a2)
                     else:
                         self._load_src_into("A", q.a2)
@@ -14954,6 +16808,11 @@ class InstrSelector:
                 return
             _sauve = None
             if _val16 != "WA" and "XSP" not in addr                     and self._scratch_vivant(_val16, q):
+                if sz == 1 and src_r in ("WA", "BC", "DE", "HL") and q.a2.raw not in self._ptr_reg \
+                        and not self._coupe("V2_NO_SCRATCH_CHAINE_PROUVEE"):
+                    self._emit(f"ld{TAB}{addr},{self._BYTE_REG[src_r]}")
+                    self._flags_reg = None
+                    return
                 _sauve = valreg if valreg.startswith("X") else _val16
                 _prof = 4 if valreg.startswith("X") else 2
                 self._emit(f"push{TAB}{_sauve}")
@@ -15038,6 +16897,10 @@ class InstrSelector:
                     and not _genv("V2_NO_ELARGI_OCTET_MOT"):
                 self._emit(f"{'exts' if signed else 'extz'}{TAB}{lo}")
             self._emit(f"{'exts' if signed else 'extz'}{TAB}{xreg}")
+            if q.a1.raw in self._spill_off and not self._coupe("V2_NO_ELARGI_CASE_JOINTURE"):
+                _off = self._spill_off[q.a1.raw] + self._arg_depth
+                _s = xreg if self._spill_slot_size(q.a1.raw) >= 4 else self._XLOW16.get(xreg, xreg)
+                self._emit(f"ld{TAB}(XSP+0x{_off:x}),{_s}")
             self._loaded_base[xreg] = q.a1.raw
             self._flags_reg = None
             return
@@ -15092,6 +16955,27 @@ class InstrSelector:
             if self._copie_vers_champ(q):
                 return
             _n0 = len(self.out)
+            if q.a1.kind == OperandKind.TEMP and self._temp_multi_def(q.a1.raw) \
+                    and q.a1.raw not in self._spill_off \
+                    and not self._coupe("V2_NO_JONCTION_CHAINE_HABITEE") \
+                    and self._chaine_bloc_anterieur(xreg, q) is not None:
+                _raz = self.reg(q.a1)
+                _xaz = self._X_OF.get(_raz, _raz) if _raz else None
+                if _xaz in self._XLOWS and _xaz != xreg and not self._r16_habite(self._XLOWS[_xaz], q) \
+                        and self._chaine_bloc_anterieur(_xaz, q) is None:
+                    xreg = _xaz
+                    self._ptr_reg[q.a1.raw] = _xaz
+            if q.a1.kind == OperandKind.TEMP and q.re is not None and q.re.raw == q.a1.raw and xreg in self._XLOW16 \
+                    and not self._temp_multi_def(q.a1.raw) and q.a1.raw not in self._spill_off \
+                    and not self._coupe("V2_NO_COPIE_CHAINE_RESIDENT") \
+                    and self._resident_alloc(self._XLOW16[xreg], q) and not self._occupants_morts_ici(xreg, q):
+                _sx = self._ptr_reg.get(q.a2.raw) if q.a2.kind == OperandKind.TEMP else None
+                _is = self.fl.intervals.get(q.a2.raw)
+                if _sx in self._XLOW16 and _sx != xreg and _is is not None and _is.end <= self._pos_of_item.get(id(q), -1) \
+                        and self._x_libre_sur_vie(q, set(self._XLOW16.values()) - {self._XLOW16[_sx]}) == _sx:
+                    self._ptr_reg[q.a1.raw] = xreg = _sx
+                else:
+                    xreg = self._maillon_hors_resident(xreg, q)
             if not self._coupe("V2_NO_ABRI_BASE_CHARGE_PTR"):
                 self._abriter_base_vivante(xreg, q)
                 _n0 = len(self.out)
@@ -15157,7 +17041,8 @@ class InstrSelector:
                     _t0 = getattr(self, "_tick_def", {}).get(q.a2.raw)
                     if _r16 and _r16 != self._XLOWS[xreg] and _t0 is not None \
                             and _r16 in ("WA", "BC", "DE", "HL", "IX", "IY", "IZ") \
-                            and self._x_ecrit.get(xreg, 0) <= _t0 \
+                            and (self._x_ecrit if self._coupe("V2_NO_ELARGIE_DEST_SEULE")
+                                 else self.__dict__.get("_x_ecrit_alu", {})).get(xreg, 0) <= _t0 \
                             and getattr(self, "_x_dest_ecrit", {}).get("X" + _r16, 0) > _t0:
                         self._emit(f"ld{TAB}{self._XLOWS[xreg]},{_r16}")
                 if (self._type_size(self._op_type(q.a2)) or 2) == 1 \
@@ -15205,6 +17090,9 @@ class InstrSelector:
                     raise SelectError(f"échelle : X-reg habité, aucun libre: {q!r}")
                 self._ptr_reg[q.re.raw] = _lib
                 xreg = _lib
+            if not self._coupe("V2_NO_ECHELLE_ABRI_CHAINE") and self._ptr_reg.get(q.a1.raw) != xreg \
+                    and self._chaine_vivante_dans(xreg, q):
+                self._abriter_base_vivante(xreg, q)
             lo = self._XLOW16.get(xreg, "WA")
             n = q.a2.index
             a1_r = self.reg(q.a1) if q.a1.kind == OperandKind.TEMP else None
@@ -15246,6 +17134,12 @@ class InstrSelector:
                 needs_ext = False
                 do_32bit_shift = True
             elif a1_x != xreg and a1_r != self._XLOW16.get(xreg):
+                self._load_u32_into(xreg, q.a1)
+                needs_ext = False
+                do_32bit_shift = True
+            elif a1_x == xreg and a1_r is None and q.a1.raw in self._spill_off and self._x_prouve(q.a1) != xreg \
+                    and self._racine_ptr(self._loaded_base.get(xreg)) != self._racine_ptr(q.a1.raw) \
+                    and not self._coupe("V2_NO_ECHELLE_DEPUIS_CASE"):
                 self._load_u32_into(xreg, q.a1)
                 needs_ext = False
                 do_32bit_shift = True
@@ -15368,8 +17262,9 @@ class InstrSelector:
 
                 def _libre_vie(x):
                     return not _vie_k or self._alloc_banc_libre_sur(x, _pos_k, _iv_k.end, _garde_k)
-                if _dst == "XHL" and q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU,
-                                                   OperandKind.IMM_RAW) \
+                _imm32 = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW) + (
+                    () if self._coupe("V2_NO_CHAMP_PLUS_IMM_L") else (OperandKind.IMM_L,))
+                if _dst == "XHL" and q.a2.kind in _imm32 \
                         and (self._r16_habite("HL", q) or not _libre_vie("XHL")) \
                         and not self._coupe("V2_NO_DEREF_ACC_HL_HABITE"):
                     _ra = self.reg(q.re)
@@ -15400,35 +17295,67 @@ class InstrSelector:
                             raise SelectError(f"accumulateur de déréf : HL habité, aucun X-reg libre : {q!r}")
                         _dst = _alt
                         self._ptr_reg[q.re.raw] = _alt
-                if _dst != "XHL" and q.a2.kind in (
-                        OperandKind.IMM_U, OperandKind.IMM_LU,
-                        OperandKind.IMM_RAW):
+                if _dst != "XHL" and q.a2.kind in _imm32:
                     self._emit(f"ld{TAB}{_dst},{self._deref_addr(q.a1.base)}")
                     _n = (q.a2.index or 0) & 0xFFFFFFFF
                     if _n:
                         self._emit(f"add{TAB}{_dst},0x{_n:x}")
                     self._ptr_offset.pop(q.re.raw, None)
+                    self._ranger_case_deref_acc(q, _dst)
                     self._flags_reg = None
                     return
                 _adr_txt = self._deref_addr(q.a1.base)
-                if q.a2.kind not in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW) \
+                if q.a2.kind not in _imm32 \
                         and (self._type_size(self._op_type(q.a2)) or 0) == 4 \
                         and "XWA" not in _adr_txt \
                         and not (q.a2.kind == OperandKind.TEMP
                                  and self._racine_ptr(self._loaded_base.get("XWA")) == self._racine_ptr(q.a2.raw)) \
                         and not self._coupe("V2_NO_DEREF_ACC_A2_CHARGE"):
                     self._load_u32_into("XWA", q.a2)
+                _xv = "XWA"
+                if q.a2.kind not in _imm32 and (self._type_size(self._op_type(q.a2)) or 0) == 4 \
+                        and not self._coupe("V2_NO_DEREF_ACC_BANCS"):
+                    if "XWA" in _adr_txt and self._racine_ptr(self._loaded_base.get("XWA")) != self._racine_ptr(q.a2.raw):
+                        _rv = self._ptr_reg.get(q.a2.raw) or self.reg(q.a2)
+                        _xv = self._X_OF.get(_rv) or (_rv if _rv in self._XLOW16 else None)
+                        if _xv in (None, "XWA", "XHL"):
+                            raise SelectError(f"accumulateur de déréf : valeur hors de portée : {q!r}")
+                    if _dst == "XHL" and (self._r16_habite("HL", q) or (
+                            q.a2.kind in (OperandKind.TEMP, OperandKind.LOCAL)
+                            and "XHL" in (self._ptr_reg.get(q.a2.raw), self._banc_x(self.reg(q.a2) or ""))
+                            and self._vivant_apres(q, q.a2.raw) is not False)):
+                        _dst = next((x for x in ("XDE", "XBC") if x not in _adr_txt and x != _xv
+                                     and not self._chaine_vivante_dans(x, q)
+                                     and not self._resident_alloc(self._XLOW16[x], q)
+                                     and not self._r16_habite(self._XLOW16[x], q) and _libre_vie(x)), None)
+                        if _dst is None:
+                            raise SelectError(f"accumulateur de déréf : HL habité, aucun X-reg libre : {q!r}")
+                        self._ptr_reg[q.re.raw] = _dst
+                        self._emit(f"ld{TAB}{_dst},{_adr_txt}")
+                        self._emit(f"add{TAB}{_dst},{_xv}")
+                        self._ptr_offset.pop(q.re.raw, None)
+                        self._ranger_case_deref_acc(q, _dst)
+                        self._flags_reg = None
+                        return
+                if _dst != "XHL" and _dst not in _adr_txt and _dst != _xv and self._r16_habite("HL", q) \
+                        and not self._coupe("V2_NO_DEREF_ACC_BANCS"):
+                    self._emit(f"ld{TAB}{_dst},{_adr_txt}")
+                    self._emit(f"add{TAB}{_dst},{_xv}")
+                    self._ptr_offset.pop(q.re.raw, None)
+                    self._ranger_case_deref_acc(q, _dst)
+                    self._flags_reg = None
+                    return
                 self._emit(f"ld{TAB}XHL,{_adr_txt}")
-                if q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU,
-                                 OperandKind.IMM_RAW):
+                if q.a2.kind in _imm32:
                     _n = (q.a2.index or 0) & 0xFFFFFFFF
                     if _n:
                         self._emit(f"add{TAB}XHL,0x{_n:x}")
                 else:
-                    self._emit(f"add{TAB}XHL,XWA")
+                    self._emit(f"add{TAB}XHL,{_xv}")
                 if _dst != "XHL":
                     self._emit(f"ld{TAB}{_dst},XHL")
                     self._ptr_offset.pop(q.re.raw, None)
+                self._ranger_case_deref_acc(q, _dst)
                 self._flags_reg = None
                 return
             _b0 = q.a1 if q.a1 is not None and q.a1.kind == OperandKind.TEMP else None
@@ -15658,7 +17585,10 @@ class InstrSelector:
                             and self._ptr_reg.get(in_xreg.raw) == xreg \
                             and not self._coupe("V2_NO_INDEX_XREG_AUTRE_R16"):
                         _ext = "exts" if self._signed_op(in_xreg) else "extz"
-                        self._emit(f"ld{TAB}{_lo_x},{_rb}")
+                        if not (lectures_perimees.reecrit_depuis_definition(self, _rb, in_xreg.raw)
+                                and lectures_perimees.ecrit_par_definition(self, xreg, in_xreg.raw)
+                                and not self._coupe("V2_NO_INDEX_XREG_ALLOC_PERIME")):
+                            self._emit(f"ld{TAB}{_lo_x},{_rb}")
                         self._emit(f"{_ext}{TAB}{xreg}")
                     self._emit(f"add{TAB}{xreg},{other_xreg}")
                     if q.re is not None and q.re.kind == OperandKind.TEMP:
@@ -15676,12 +17606,59 @@ class InstrSelector:
                     mem = self._emit_u32_mem_operand(other) \
                         if other_sz >= 4 else None
                     if mem is not None:
+                        _rb = (self.reg(in_xreg) if in_xreg.kind in (OperandKind.TEMP, OperandKind.LOCAL) else None)
+                        _lo_x = self._XLOW16.get(xreg)
+                        _sz_in = self._type_size(self._op_type(in_xreg)) or 2
+                        _r16 = self._banque_r16(_rb) if _rb else None
+                        if _sz_in <= 2 and _lo_x and _r16 and not _rb.startswith("X") \
+                                and self._loaded_base.get(xreg) != in_xreg.raw \
+                                and self._x_prouve(in_xreg) != xreg \
+                                and self._ptr_reg.get(in_xreg.raw) == xreg \
+                                and in_xreg.raw not in self._indexed_addr \
+                                and not self._coupe("V2_NO_INDEX_XREG_BASE_MEM"):
+                            _ext = "exts" if self._signed_op(in_xreg) else "extz"
+                            if _r16 != _lo_x:
+                                if _sz_in == 1 and _r16 in self._BYTE_REG and _lo_x in self._BYTE_REG:
+                                    self._emit(f"ld{TAB}{self._BYTE_REG[_lo_x]},{self._BYTE_REG[_r16]}")
+                                else:
+                                    self._emit(f"ld{TAB}{_lo_x},{_r16}")
+                            if _sz_in == 1:
+                                self._emit(f"{_ext}{TAB}{_lo_x}")
+                            self._emit(f"{_ext}{TAB}{xreg}")
                         self._emit(f"add{TAB}{xreg},{mem}")
                     elif other.kind in (OperandKind.TEMP, OperandKind.LOCAL,
                                         OperandKind.PARAM):
                         sz = self._type_size(self._op_type(other)) or 2
-                        if sz <= 2:
-                            r2 = self.reg(other)
+                        r2 = self.reg(other) if sz <= 2 else None
+                        if sz <= 2 and xreg == "XWA" and r2 != "WA" \
+                                and (r2 is not None or other.kind == OperandKind.PARAM) \
+                                and not self._coupe("V2_NO_PTR_ADD_INDEX_BASE_XWA"):
+                            _ext = "exts" if self._signed_op(other) else "extz"
+                            _s = None
+                            try:
+                                _s = self._safe_scratch(evite=("WA",) + ((r2,) if r2 else ()), q=q)
+                            except SelectError:
+                                _s = None
+                            if _s not in self._X_OF or _s == "WA" \
+                                    or self._chaine_vivante_dans(self._X_OF[_s], q) \
+                                    or self._r16_habite(_s, q):
+                                _s = None
+                            _pousse = _s is None
+                            if _pousse:
+                                _s = next(r for r in ("BC", "DE", "HL") if r != r2)
+                                self._emit(f"push{TAB}{self._X_OF[_s]}")
+                            if r2 is not None:
+                                if r2 != _s:
+                                    self._emit(f"ld{TAB}{_s},{r2}")
+                            else:
+                                off = self.param_off.get(other.index, 4) + self._arg_depth \
+                                    + (4 if _pousse else 0)
+                                self._emit(f"ld{TAB}{_s},(XSP+0x{off:x})")
+                            self._emit(f"{_ext}{TAB}{self._X_OF[_s]}")
+                            self._emit(f"add{TAB}{xreg},{self._X_OF[_s]}")
+                            if _pousse:
+                                self._emit(f"pop{TAB}{self._X_OF[_s]}")
+                        elif sz <= 2:
                             if r2 is not None and r2 != "WA":
                                 self._emit(f"ld{TAB}WA,{r2}")
                             elif r2 is None and other.kind == OperandKind.PARAM:
@@ -15785,6 +17762,8 @@ class InstrSelector:
                     self._emit(f"add{TAB}{xreg},0x{v:x}")
                 if q.re is not None and q.re.kind == OperandKind.TEMP:
                     self._loaded_base[xreg] = q.re.raw
+                    if self._ptr_offset.get(q.re.raw) and not self._coupe("V2_NO_DECALAGE_DANS_REG"):
+                        self._ptr_offset[q.re.raw] = 0
                 self._flags_reg = None
                 return
             if offop.kind not in imm_kinds:
@@ -15826,15 +17805,22 @@ class InstrSelector:
                                 and not self._chaine_vivante_dans(_xre, q):
                             _nx = _xre
                         else:
-                            raise SelectError(f"base hors X habité : aucun X-reg libre : {q!r}")
+                            _nx = None if self._coupe("V2_NO_BASE_HORS_X_HABITE_REEL") \
+                                else self._x_reellement_libre(q)
+                            if _nx is None:
+                                raise SelectError(f"base hors X habité : aucun X-reg libre : {q!r}")
                     if _nx is not None:
                         xreg = _nx
                         self._ptr_reg[q.re.raw] = _nx
             reload_xwa = xreg == "XWA" and not self._is_read_only_use(q.re)
             if reload_xwa or self._loaded_base.get(xreg) != base.raw:
+                if self._loaded_base.get(xreg) != base.raw and not self._coupe("V2_NO_ABRI_BASE_RECHARGEE"):
+                    self._abriter_base_vivante(xreg, q)
                 self._load_u32_into(xreg, base)
                 self._loaded_base[xreg] = base.raw
             self._ptr_offset[q.re.raw] = offop.index & 0xFFFFFFFF
+            self.__dict__.setdefault("_champ_dans_x", {})[xreg] = \
+                (q.re.raw, self.__dict__.get("_x_ecrit_reel", {}).get(xreg, 0))
             if (offop.index & 0xFFFFFFFF) == 0 and not re_derefed \
                     and not _genv("V2_NO_OFFSET0_RESULTAT"):
                 self._loaded_base[xreg] = q.re.raw
@@ -15966,9 +17952,30 @@ class InstrSelector:
                         raise SelectError(f"binop déréf : pas de scratch hors {addr}")
                 if self.reg(q.a1) != calc:
                     self._load_src_into(calc, q.a1)
+                elif not byte and calc in self._BYTE_REG and self._is_byte(q.a1) \
+                        and not self._coupe("V2_NO_BINOP_DEREF_A1_OCTET"):
+                    self._emit(f"{'exts' if self._signed_op(q.a1) else 'extz'}{TAB}{calc}")
                 op_mnem = {"+": "add", "-": "sub", "&": "and",
                            "|": "or", "^": "xor"}[q.op]
-                self._emit(f"{op_mnem}{TAB}{calc},{addr}")
+                if not byte and (self._deref_value_size(q.a2) == 1 or self._operand_is_byte(q.a2)) \
+                        and not self._coupe("V2_NO_BINOP_DEREF_SOURCE_OCTET"):
+                    _hors = [r for r in ("WA", "BC", "DE", "HL") if _fam(r) not in fams and _fam(r) != _fam(calc)]
+                    _t = next((r for r in _hors if self._r16_libre_ici(q, r) and not self._operande_survit(r, q)), None)
+                    _pile = _t is None
+                    if _pile:
+                        if not _hors or "XSP" in addr:
+                            raise SelectError(f"binop déréf octet : pas de registre hors {addr}")
+                        _t = _hors[0]
+                        self._emit(f"push{TAB}{self._X_OF[_t]}")
+                    else:
+                        self._loaded_base.pop(self._X_OF[_t], None)
+                    self._emit(f"ld{TAB}{self._BYTE_REG[_t]},{addr}")
+                    self._emit(f"{'exts' if self._signed_op(q.a2) else 'extz'}{TAB}{_t}")
+                    self._emit(f"{op_mnem}{TAB}{calc},{_t}")
+                    if _pile:
+                        self._emit(f"pop{TAB}{self._X_OF[_t]}")
+                else:
+                    self._emit(f"{op_mnem}{TAB}{calc},{addr}")
                 if spille:
                     off = self._spill_off[q.re.raw] + self._arg_depth
                     self._emit(f"ld{TAB}(XSP+0x{off:x}),{calc}")
@@ -16040,6 +18047,8 @@ class InstrSelector:
             r1 = self.reg(q.a1)
             if r1 is None and q.a1.raw in self._ptr_reg:
                 r1 = self._XLOW16.get(self._ptr_reg[q.a1.raw])
+            if r1 != lo and not self._coupe("V2_NO_ABRI_INDEX_MASQUE"):
+                self._abriter_base_vivante(xreg, q)
             if r1 is not None:
                 if r1 != lo:
                     self._emit(f"ld{TAB}{lo},{r1}")
@@ -16060,6 +18069,9 @@ class InstrSelector:
             mn = {"&": "and", "|": "or", "^": "xor"}[q.op]
             self._emit(f"{mn}{TAB}{lo},0x{q.a2.index & 0xFFFF:x}")
             self._masque_pose = (lo, q.re.raw)
+            if not hasattr(self, "_masques_bas"):
+                self._masques_bas = []
+            self._masques_bas.append(self.out[-1])
             _ra = self.reg(q.re)
             _xa_r = self._X_OF.get(_ra or "")
             _banc_chaine = False
@@ -16074,6 +18086,9 @@ class InstrSelector:
                     and not _banc_chaine \
                     and not self._coupe("V2_NO_INDEX_VALEUR_RECOPIE"):
                 self._emit(f"ld{TAB}{_ra},{lo}")
+            elif _ra is not None and _ra != lo and _banc_chaine \
+                    and not self._coupe("V2_NO_MASQUE_NOTE_CHAINE"):
+                self._loaded_base[xreg] = q.re.raw
             if _ra is None and q.re.raw in self._spill_off \
                     and not self._coupe("V2_NO_MASQUE_CASE"):
                 _t = self._spill_slot_size(q.re.raw)
@@ -16145,7 +18160,17 @@ class InstrSelector:
                     if _xb in self._XLOW16:
                         _ev += [self._XLOW16[_xb], _xb]
                 _w = self._safe_scratch(evite=tuple(_ev), q=q)
-                if _w in ("WA", "BC", "DE", "HL") \
+                _habite = _w in self._X_OF and self._r16_habite(_w, q) \
+                    and not self._coupe("V2_NO_DIVISEUR_SCRATCH_HABITE")
+                if (_habite or (_w in self._X_OF and self._chaine_vivante_dans(self._X_OF[_w], q))) \
+                        and (_habite or not self._coupe("V2_NO_DIVISEUR_SCRATCH_CHAINE")):
+                    _w = next((r for r in ("IX", "IY", "IZ")
+                               if self._ixyz_libre(r) and not self._r16_habite(r, q)
+                               and not self._chaine_vivante_dans(self._X_OF[r], q)
+                               and r not in _ev), None)
+                    if _w is None:
+                        raise SelectError(f"ptr div : scratch du diviseur sur une chaîne vivante: {q!r}")
+                if _w in ("WA", "BC", "DE", "HL", "IX", "IY", "IZ") \
                         and self._banque_r16(_w) not in {self._banque_r16(r) for r in _ev}:
                     _wb = self._BYTE_REG.get(_w, _w)
                     if self._operand_is_byte(q.a2):
@@ -16382,14 +18407,18 @@ class InstrSelector:
                     self._flags_reg = None
                     return
         if q.op in ("<<", ">>") and q.re is not None and q.re.kind == OperandKind.TEMP \
-                and self.reg(q.re) is None \
+                and (self.reg(q.re) is None or (
+                    self._ptr_reg.get(q.re.raw) in self._XLOW16
+                    and self._banque_r16(self.reg(q.re)) != self._XLOW16[self._ptr_reg[q.re.raw]]
+                    and self._chaine_vivante_dans(self._X_OF.get(self._banque_r16(self.reg(q.re))) or "", q)
+                    and not self._coupe("V2_NO_SHIFT_ALLOC_CHAINE_VIVANTE"))) \
                 and q.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL,
                                   OperandKind.PARAM, OperandKind.SYMBOL) \
                 and q.a2 is not None \
                 and q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW) \
                 and self._ptr_reg.get(q.re.raw) in self._XLOW16 \
                 and not self._coupe("V2_NO_SHIFT_IMM_DANS_CHAINE"):
-            _x = self._ptr_reg[q.re.raw]
+            _x = self._maillon_hors_resident(self._ptr_reg[q.re.raw], q)
             _lo = self._XLOW16[_x]
             _sg = self._signed_op(q.a1)
             _oct = self._operand_is_byte(q.a1) and _lo in self._BYTE_REG
@@ -16443,6 +18472,9 @@ class InstrSelector:
             elif _lo and _r and not _genv("V2_NO_SHIFT_VERS_CHAINE"):
                 _rx = self._X_OF.get(_r) or self._SUB_TO_X.get(_r)
                 if _rx != _x:
+                    _x = self._maillon_hors_resident(_x, q)
+                    _lo = self._XLOW16[_x]
+                if _rx != _x:
                     _oct = self._operand_is_byte(q.a1) or self._is_byte(q.re)
                     _rb = self._BYTE_REG.get(_r, _r)
                     if (_oct or _r in self._SUB_TO_X) \
@@ -16454,6 +18486,12 @@ class InstrSelector:
                     if not _genv("V2_NO_SHIFT_CHAINE_X"):
                         self._emit(f"{'exts' if self._signed_op(q.re) else 'extz'}"
                                    f"{TAB}{_x}")
+                    self._loaded_base[_x] = q.re.raw
+                elif (self._type_size(self._op_type(q.re)) or 4) < 4 and not self._coupe("V2_NO_SHIFT_CHAINE_SUR_PLACE"):
+                    _sg = "exts" if self._signed_op(q.re) else "extz"
+                    if (self._operand_is_byte(q.a1) or self._is_byte(q.re) or _r in self._SUB_TO_X) and _lo in self._BYTE_REG:
+                        self._emit(f"{_sg}{TAB}{_lo}")
+                    self._emit(f"{_sg}{TAB}{_x}")
                     self._loaded_base[_x] = q.re.raw
             return
         if q.op in ("+=", "-=") and q.a1.kind == OperandKind.DEREF \
@@ -16573,7 +18611,14 @@ class InstrSelector:
                 if not (_deja and _xa == _xr):
                     if self._chaine_vivante_dans(_xr, q) \
                             or self._resident_alloc(self._XLOW16.get(_xr, "WA"), q):
-                        raise SelectError(f"valeur en X-reg : destination tenue : {q!r}")
+                        _nx = self._x_libre_sur_vie(q, {self._XLOW16.get(_xr, "WA")}) \
+                            if getattr(self, "_gc_flag", False) and not getattr(self, "_spill_idiome", True) \
+                            and not self._coupe("V2_NO_ALU_IMM_VALEUR_X_AILLEURS") else None
+                        if _nx is None:
+                            raise SelectError(f"valeur en X-reg : destination tenue : {q!r}")
+                        _xr = self._ptr_reg[q.re.raw] = _nx
+                    if not self._coupe("V2_NO_ABRI_MASQUE_32"):
+                        self._abriter_base_vivante(_xr, q)
                     if _deja:
                         self._emit(f"ld{TAB}{_xr},{_xa}")
                     else:
@@ -16586,13 +18631,30 @@ class InstrSelector:
                 if _ra is not None and self._X_OF.get(_ra, _ra) != _xr:
                     _dernier = getattr(self, "_gc_flag", False) \
                         and not getattr(self, "_spill_idiome", True)
-                    if not _dernier and not self._coupe("V2_NO_ALU_IMM_X_RECOPIE_HABITEE") \
+                    if (not _dernier or (_TRANSFORMEE[0] and not self._coupe(
+                            "V2_NO_ALU_IMM_X_RECOPIE_TRANSFORMEE"))) \
+                            and not self._coupe("V2_NO_ALU_IMM_X_RECOPIE_HABITEE") \
                             and self._resident_alloc(self._XLOW16.get(_ra, _ra), q):
                         raise SelectError(f"valeur en X-reg : allocateur habité : {q!r}")
                     if not _dernier and not self._coupe("V2_NO_ALU_IMM_X_RECOPIE_CHAINE") \
                             and self._X_OF.get(_ra, _ra) in self._XLOWS \
                             and self._chaine_vivante_dans(self._X_OF.get(_ra, _ra), q):
                         raise SelectError(f"valeur en X-reg : recopie sur une chaîne tenue : {q!r}")
+                    _xra = self._X_OF.get(_ra, _ra)
+                    if _dernier and _xra in self._XLOWS and _xra != _xr and _xr in self._XLOW16 \
+                            and (self._chaine_vivante_dans(_xra, q)
+                                 or (not self._coupe("V2_NO_RECOPIE_LOGEE_SUIVI")
+                                     and lectures_perimees.tenue(self, _xra, q))) \
+                            and not self._coupe("V2_NO_RECOPIE_LOGEE_CHAINE"):
+                        self.alloc.mapping[q.re.raw] = _xr if str(_ra).startswith("X") else self._XLOW16[_xr]
+                        self._flags_reg = None
+                        return
+                    if _dernier and _xra in self._XLOWS and _xra != _xr \
+                            and not self._coupe("V2_NO_ALU_IMM_X_RECOPIE_ABRI") \
+                            and self._chaine_vivante_dans(_xra, q):
+                        self._abriter_base_vivante(_xra, q)
+                        if self._chaine_vivante_dans(_xra, q):
+                            raise SelectError(f"valeur en X-reg : chaîne tenue non abritable : {q!r}")
                     _sz = self._type_size(self._op_type(q.re)) or 2
                     if _largeur_reg(_ra) == 4 or _sz == 4:
                         self._emit(f"ld{TAB}{self._X_OF.get(_ra, _ra)},{_xr}")
@@ -16664,6 +18726,11 @@ class InstrSelector:
                 _ra = self.reg(q.a1)
                 _src = (self._BYTE_REG.get(_ra, _ra)
                         if (_byte and _ra is not None) else _ra)
+                if not _byte and _ra in self._X_OF \
+                        and self._type_size(self._op_type(q.a1)) == 4 \
+                        and self._ptr_reg.get(q.a1.raw) == self._X_OF[_ra] \
+                        and not self._coupe("V2_NO_ALU_MEM_SOURCE32"):
+                    _src = self._X_OF[_ra]
                 _l_mem = self._type_size(self._deref_type(q.a2)) or 0
                 _sz_re = self._type_size(self._op_type(q.re)) or 0
                 if _byte and not self._is_byte(q.re) and _sz_re in (2, 4) \
@@ -16681,6 +18748,20 @@ class InstrSelector:
                     if _sa is not None and (_sa == _w or self._X_OF.get(_sa) == _tw
                                             or _sa == _tw):
                         _sa = _tw
+                    if _sa != _tw and self._X_OF[_w] in re.findall(r"X[A-Z]{2}", _mem) \
+                            and not self._coupe("V2_NO_ALU_MEM_OCTET_ADRESSE"):
+                        _imm = q.a1.kind in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW)
+                        if not _imm and (_sa is None or self._type_size(self._op_type(q.a1)) != _sz_re):
+                            raise SelectError(f"ptr quad non géré (octet, adresse dans le résultat): {q!r}")
+                        self._emit(f"ld{TAB}{self._BYTE_REG[_w]},{_mem}")
+                        self._emit(f"extz{TAB}{_w}")
+                        if _sz_re == 4:
+                            self._emit(f"extz{TAB}{_tw}")
+                        _o = f"0x{(q.a1.index or 0) & (0xFFFFFFFF if _sz_re == 4 else 0xFFFF):x}" if _imm \
+                            else (self._X_OF.get(_sa, _sa) if _sz_re == 4 else _sa)
+                        self._emit(f"{_ALU_REG[q.op]}{TAB}{_tw},{_o}")
+                        self._flags_reg = None
+                        return
                     if _sa != _tw:
                         if _sa is not None:
                             self._ld_ajuste(_tw, _sa, self._signed_op(q.a1))
@@ -16711,6 +18792,16 @@ class InstrSelector:
                         self._emit(f"extz{TAB}{_tgt}")
                     self._flags_reg = None
                     return
+                if q.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL) and _tgt.startswith("X") and _src is not None:
+                    _xa1 = self._ptr_reg.get(q.a1.raw)
+                    if _xa1 in self._XLOW16 and self._loaded_base.get(_xa1) == q.a1.raw \
+                            and self._banque_r16(_src) != self._XLOW16[_xa1] \
+                            and not self._ptr_offset.get(q.a1.raw) \
+                            and not self._coupe("V2_NO_ALU_MEM_A1_CHAINE"):
+                        _src = _xa1
+                    elif _src in self._X_OF and (self._type_size(self._op_type(q.a1)) or 0) == 4 \
+                            and not self._coupe("V2_NO_ALU_MEM_A1_CHAINE"):
+                        _src = self._X_OF[_src]
                 _famt = _tgt if _tgt.startswith("X") else (
                     self._X_OF.get(_tgt) or self._SUB_TO_X.get(_tgt))
                 _fams_m = set(re.findall(r"\bX[A-Z]{2,3}\b", _mem))
@@ -16817,6 +18908,23 @@ class InstrSelector:
                 self._ptr_reg[_base] = _x
                 if _ov is not None:
                     self._temp_override[q.re.raw] = _ov
+            elif (self.reg(q.re) in ("WA", "A", "W", "XWA") or not self._coupe("V2_NO_COMPOSE_BANC_ADRESSE")
+                  and self.reg(q.re) is not None and self._banc_x(self.reg(q.re)) in {
+                      self._banc_x(t) for t in re.findall(r"\b(X?[A-Z]{1,3})\b", _adr)}) \
+                    and q.re.raw not in self._temp_override \
+                    and not self._coupe("V2_NO_DECALAGE_COMPOSE_BASE"):
+                _pris = {self._X_OF.get(t) or self._SUB_TO_X.get(t) or t for t in re.findall(r"\b(X?[A-Z]{1,3})\b", _adr)}
+                _r2a = self.reg(q.a2) if q.a2.kind in (OperandKind.TEMP, OperandKind.LOCAL) else None
+                _pris.add(self._X_OF.get(self._banque_r16(_r2a or "") or _r2a))
+                _r2 = next((w for w in ("HL", "DE", "BC") if self._X_OF[w] not in _pris and not self._r16_habite(w, q)
+                            and not self._chaine_vivante_dans(self._X_OF[w], q)), None)
+                if _r2 is None and not self._is_byte(q.re):
+                    _r2 = next((w for w in ("IX", "IY", "IZ") if self._X_OF[w] not in _pris and self._ixyz_libre(w)
+                                and not self._r16_habite(w, q) and not self._chaine_vivante_dans(self._X_OF[w], q)), None)
+                if _r2 is None and _pris & {"XHL", "XDE", "XBC"}:
+                    raise SelectError(f"ptr quad non géré (décalage composé, aucun banc hors de l'adresse): {q!r}")
+                if _r2 is not None and _pris & {"XHL", "XDE", "XBC"}:
+                    self._temp_override[q.re.raw] = self._BYTE_REG.get(_r2, _r2) if self._is_byte(q.re) else _r2
             q1 = Quad(q.op[:-1], q.a1, q.a2, q.re, q.line)
             q2 = Quad("=", q.a1, q.re, q.re, q.line)
             _p = self._pos_of_item.get(id(q))
@@ -16836,6 +18944,18 @@ class InstrSelector:
                 else:
                     self._ptr_reg[_base] = _sauve_pr
             return
+        if q.op in ("+=", "-=", "&=", "|=", "^=") and q.a1.kind in (OperandKind.LOCAL, OperandKind.TEMP) \
+                and q.a2.kind == OperandKind.TEMP and q.a2.raw in self._ptr_reg and self._ptr_reg.get(q.a1.raw) in (None, self.reg(q.a1)) \
+                and self._type_size(self._op_type(q.a1)) == 4 and self._type_size(self._op_type(q.a2)) == 4 \
+                and (q.re is None or self._morte_partout(q.re.raw, q)) and not self._coupe("V2_NO_COMPOSE_CHAINE_32"):
+            _xs, _r = self._ptr_reg[q.a2.raw], self.reg(q.a1)
+            _dst = (_r if _r in self._XLOW16 else self._X_OF.get(_r)) if _r is not None else None
+            if _r is None and q.a1.raw in self._spill_off:
+                _dst = f"(XSP+0x{self._spill_off[q.a1.raw] + self._arg_depth:x})"
+            if _dst is not None and _dst != _xs:
+                self._emit(f"{ {'+=': 'add', '-=': 'sub', '&=': 'and', '|=': 'or', '^=': 'xor'}[q.op] }{TAB}{_dst},{_xs}")
+                self._flags_reg = None
+                return
         raise SelectError(f"ptr quad non géré: {q!r}")
 
     def _emit_muldiv_memoire(self, q: Quad) -> bool:
@@ -16903,7 +19023,9 @@ class InstrSelector:
                 if rd != "WA":
                     self._emit(f"ld{TAB}{rd},WA")
                 if case is not None:
-                    self._emit(f"ld{TAB}{case},{self._BYTE_REG[rd]}")
+                    _mot = case.startswith("(XSP") and q.re.raw in self._spill_off \
+                        and self._spill_slot_size(q.re.raw) >= 2 and not self._coupe("V2_NO_PRODUIT_CASE_MOT_MEM")
+                    self._emit(f"ld{TAB}{case},{rd if _mot else self._BYTE_REG[rd]}")
                 if _abri:
                     self._arg_depth -= 4
                     self._emit(f"pop{TAB}XWA")
@@ -16979,6 +19101,22 @@ class InstrSelector:
                 self._emit(f"ld{TAB}({dst.name}),{_xp}")
                 self._flags_reg = None
                 return
+        if _xp is not None and dst.kind == OperandKind.LOCAL and (self._type_size(self._op_type(dst)) or 0) == 4 \
+                and not self._coupe("V2_NO_PRODUIT16_ENTIER") and not self._coupe("V2_NO_PRODUIT16_LOCALE"):
+            _t = self._x_tenu.get(_xp)
+            _rd = self._ptr_reg.get(dst.raw) or self.reg(dst)
+            if _t is not None and _t[0] == src.raw and self._x_ecrit.get(_xp, 0) == _t[1]:
+                if _rd in self._XLOW16:
+                    if _rd != _xp:
+                        self._emit(f"ld{TAB}{_rd},{_xp}")
+                    self._loaded_base.pop(_rd, None)
+                    self._hl_holds = None
+                    self._flags_reg = None
+                    return
+                if _rd is None and dst.raw in self._spill_off and self._spill_slot_size(dst.raw) >= 4:
+                    self._emit(f"ld{TAB}(XSP+0x{self._spill_off[dst.raw] + self._arg_depth:x}),{_xp}")
+                    self._flags_reg = None
+                    return
         if _xp is not None and dst.kind == OperandKind.TEMP \
                 and not self._coupe("V2_NO_PRODUIT16_ENTIER"):
             _t = self._x_tenu.get(_xp)
@@ -17050,6 +19188,15 @@ class InstrSelector:
                         and _q.a1 is not None
                         and (self._type_size(self._op_type(_q.a1)) or 4) < 4
                         for _bb in self.cfg.blocks for _q in _bb.items)
+                if _conflit and not _xd_libre \
+                        and self._banque_r16(self.alloc.mapping.get(dst.raw)) == self._banque_r16(_xd) \
+                        and not self._coupe("V2_NO_ALIAS_COPIE_ALLOC"):
+                    _xd_libre = not any(
+                        v not in (dst.raw, src.raw) and r is not None
+                        and self._banque_r16(r) == self._banque_r16(_xd)
+                        and (jv := self.fl.intervals.get(v)) is not None
+                        and jv.start < _ivd.end and jv.end > _pos
+                        for v, r in self._ptr_reg.items())
                 if _conflit and _xd_libre:
                     self._emit(f"ld{TAB}{_xd},{_xs}")
                     self._ptr_reg[dst.raw] = _xd
@@ -17167,6 +19314,12 @@ class InstrSelector:
                     self._hl_holds = None
                 return
             if ret_reg == "HL" and self._operand_is_byte(src):
+                if src.kind == OperandKind.TEMP and self.reg(src) in ("WA", "BC", "DE") \
+                        and self._produit_d_octets(src.raw) and not self._produit_tronque(q.re, src) \
+                        and not self._coupe("V2_NO_PRODUIT_OCTETS_RETOUR"):
+                    self._emit(f"ld{TAB}HL,{self.reg(src)}")
+                    self._hl_holds = None
+                    return
                 self._load_src_into("L", src)
                 ext = "exts" if self._signed_op(src) else "extz"
                 self._emit(f"{ext}{TAB}HL")
@@ -17212,10 +19365,13 @@ class InstrSelector:
                            if not self._r16_habite(w, q)), None)
                 _r = (self._BYTE_REG[_w] if sz_re == 1 else _w) if _w else \
                     ("A" if sz_re == 1 else "WA")
+                _dp = 4 if _w is None and not self._coupe("V2_NO_STORE_GLOBAL_PUSH_COMPTE") else 0
                 if _w is None:
                     self._emit(f"push{TAB}XWA")
+                self._arg_depth += _dp
                 self._load_src_into(_r, src)
                 self._emit(f"ld{TAB}({dst.name}),{_r}")
+                self._arg_depth -= _dp
                 if _w is None:
                     self._emit(f"pop{TAB}XWA")
                 if _w == "HL" or _w is None:
@@ -17308,6 +19464,11 @@ class InstrSelector:
                         and not self._coupe("V2_NO_U32X_CASE_LIBRE_ICI"):
                     _u32x = next((c for c in ("XWA", "XBC", "XDE")
                                   if not self._r16_habite(self._XLOWS[c], q)), _u32x)
+                    if _u32x == "XHL" and not self._coupe("V2_NO_U32X_CASE_LIBRE_IXY"):
+                        _u32x = next((c for c in ("XIX", "XIY", "XIZ")
+                                      if not self._r16_habite(self._XLOWS[c], q)
+                                      and (self.fn.is_interrupt or self._ixyz_libre(c[1:]))
+                                      and not self._chaine_vivante_dans(c, q)), _u32x)
             _rdj = self.reg(dst)
             _xj = self._X_OF.get(_rdj, _rdj) if _rdj else None
             def _banc_libre_pour_dst(x):
@@ -17333,6 +19494,27 @@ class InstrSelector:
                     and (not self._r16_habite(self._XLOWS[_xj], q)
                          or (not _multi and _banc_libre_pour_dst(_xj))):
                 _u32x = _xj
+            _abri_xhl = False
+            if _u32x == "XHL" and self._r16_habite("HL", q) \
+                    and not self._coupe("V2_NO_U32X_CASE_ABRI_PILE"):
+                if dst.raw in self._spill_off and dst.raw not in getattr(self, "_frame_temp_off", {}):
+                    _abri_xhl = True
+                elif not (getattr(self, "_gc_flag", False)
+                          and not getattr(self, "_spill_idiome", True)):
+                    raise SelectError(f"u32 : XHL habité, aucun X-reg libre : {q!r}")
+            if _abri_xhl:
+                self._emit(f"push{TAB}XHL")
+                self._arg_depth += 4
+                self._load_u32_into("XHL", src)
+                _off = self._spill_off[dst.raw] + self._arg_depth
+                _s = "XHL" if self._spill_slot_size(dst.raw) >= 4 else "HL"
+                self._emit(f"ld{TAB}(XSP+0x{_off:x}),{_s}")
+                self._arg_depth -= 4
+                self._emit(f"pop{TAB}XHL")
+                self._ptr_reg.pop(dst.raw, None)
+                self._flags_reg = None
+                self._hl_holds = None
+                return
             self._load_u32_into(_u32x, src)
             self._ptr_reg.setdefault(dst.raw, _u32x)
             if self._ptr_reg.get(dst.raw) == _u32x \
@@ -17391,9 +19573,21 @@ class InstrSelector:
             byte = self._is_byte(dst)
             large = (self._type_size(self._op_type(dst)) or 2) >= 4
             if large:
-                self._load_u32_into("XWA", src)
-                self._emit(f"ld{TAB}(XSP+0x{off:x}),XWA")
-                self._loaded_base.pop("XWA", None)
+                _xr = "XWA"
+                if not self._coupe("V2_NO_PARAM_ECRIT32_SANS_WA") and self._r16_habite("WA", q):
+                    _l = next((r for r in ("BC", "DE", "HL") if not self._r16_habite(r, q)), None)
+                    if _l is not None:
+                        _xr = "X" + _l
+                    elif src.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW,
+                                      OperandKind.IMM_LU, OperandKind.IMM_L):
+                        _v = src.index & 0xFFFFFFFF
+                        self._emit(f"ldw{TAB}(XSP+0x{off:x}),0x{_v & 0xFFFF:x}")
+                        self._emit(f"ldw{TAB}(XSP+0x{off + 2:x}),0x{_v >> 16:x}")
+                        self._flags_reg = None
+                        return
+                self._load_u32_into(_xr, src)
+                self._emit(f"ld{TAB}(XSP+0x{off:x}),{_xr}")
+                self._loaded_base.pop(_xr, None)
             elif src.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW,
                               OperandKind.IMM_LU, OperandKind.IMM_L):
                 v = src.index & (0xFF if byte else 0xFFFF)
@@ -17415,10 +19609,18 @@ class InstrSelector:
                             reg = self._BYTE_REG[_l] if byte else _l
                             self._load_src_into(reg, src)
                     if reg not in ("A", "WA"):
+                        if not byte and reg == _sr and self._is_byte(src) \
+                                and not self._coupe("V2_NO_PARAM_ECRIT_OCTET_ETENDU"):
+                            self._emit(f"{'exts' if self._signed_op(src) else 'extz'}{TAB}{reg}")
                         self._emit(f"ld{TAB}(XSP+0x{off:x}),{reg}")
                         self._flags_reg = None
                         return
+                _n0 = len(self.out)
                 self._load_src_into(reg, src)
+                if not byte and reg == "WA" and len(self.out) == _n0 and self._is_byte(src) \
+                        and not re.match(r"\text[sz]\tWA\b", self.out[-1] if self.out else "") \
+                        and not self._coupe("V2_NO_PARAM_ECRIT_OCTET_ETENDU"):
+                    self._emit(f"{'exts' if self._signed_op(src) else 'extz'}{TAB}WA")
                 self._emit(f"ld{TAB}(XSP+0x{off:x}),{reg}")
             self._flags_reg = None
             return
@@ -17429,6 +19631,14 @@ class InstrSelector:
                     and not _genv("V2_NO_SPILL_COPIE4"):
                 _xs = self._ptr_reg.get(src.raw) \
                     if src.kind in (OperandKind.TEMP, OperandKind.LOCAL) else None
+                if _xs is not None and src.raw in self._spill_off \
+                        and self._x_prouve(src) != _xs \
+                        and (self._type_size(self._op_type(src)) or 0) == 4 \
+                        and not self._coupe("V2_NO_SPILL_COPIE4_PREUVE"):
+                    _ivs = self.fl.intervals.get(src.raw)
+                    _ws = getattr(self, "_cases32", {}).get(self._spill_off.get(src.raw))
+                    if _ivs is not None and _ws is not None and _ivs.start <= _ws <= _ivs.end:
+                        _xs = None
                 if _xs is None:
                     _xs = self._X_OF.get(self._scratch_hors_chaine_xwa(q, False),
                                          "XWA")
@@ -17486,6 +19696,18 @@ class InstrSelector:
                 if _abri is not None:
                     self._emit(f"pop{TAB}{_abri}")
                     self._arg_depth -= 2
+            self._flags_reg = None
+            return
+        if dr is None and dst.kind == OperandKind.TEMP and self._ptr_reg.get(dst.raw) in self._XLOWS \
+                and (self._type_size(self._op_type(dst)) or 0) == 4 \
+                and self._type_size(self._op_type(src)) == 4 \
+                and not self._coupe("V2_NO_COPIE_VERS_CHAINE_SEULE") and _COPIE_CHAINE_PERMISE[0]:
+            _xc = self._ptr_reg[dst.raw]
+            if self._loaded_base.get(_xc) != src.raw:
+                self._abriter_base_vivante(_xc, q)
+            self._load_u32_into(_xc, src)
+            self._loaded_base[_xc] = dst.raw
+            self._noter_tenu(_xc, dst.raw)
             self._flags_reg = None
             return
         if dr is None:
@@ -18133,6 +20355,18 @@ class InstrSelector:
                 _sc16 = self._safe_scratch(evite=(rr, self.reg(q.a2)) + _adr_r16,
                                            q=q)
                 _scb = self._BYTE_REG.get(_sc16)
+                if _a2_adr_lo and (_scb is None or _scb == lo or _scb == _a1b or _sc16 in _adr_r16) \
+                        and not self._coupe("V2_NO_A2_ADRESSE_SCRATCH_A1"):
+                    if _scb is not None and _scb == _a1b and _sc16 not in _adr_r16 \
+                            and not self._r16_habite(_sc16, q):
+                        self._emit(f"{_ALU_REG[q.op]}{TAB}{_scb},{_a2b}")
+                        self._emit(f"ld{TAB}{lo},{_scb}")
+                        self._flags_reg = None
+                        self._hl_holds = None
+                        return
+                    _sc16 = next(r for r in ("WA", "HL", "BC", "DE")
+                                 if r != rr and r not in _adr_r16 and self._BYTE_REG[r] != _a1b)
+                    _scb = self._BYTE_REG[_sc16]
                 if _scb is not None and _scb != lo and _a1b != _scb \
                         and _sc16 not in _adr_r16:
                     _abri = None
@@ -18250,11 +20484,39 @@ class InstrSelector:
                         _dz = _rx
                         self._loaded_base[_rx] = q.re.raw
                         self._noter_tenu(_rx, q.re.raw)
+                elif _dz == _acc and q.re is not None and q.re.kind == OperandKind.TEMP \
+                        and not self._coupe("V2_NO_PLI_XX_DEST_ALLOUEE"):
+                    _rr = self._ptr_reg.get(q.re.raw) or self.reg(q.re)
+                    _rx = _rr if _rr in self._XLOW16 else self._X_OF.get(_rr or "")
+                    if _rx and _rx != _acc and not (_acc == _a1x and self._vivant_apres(q, q.a1.raw) is not False):
+                        _dz = _rx
+                        self._loaded_base[_rx] = q.re.raw
+                        self._noter_tenu(_rx, q.re.raw)
                 self._emit(f"ld{TAB}{_dz},0x0")
+                if q.re is not None and q.re.kind == OperandKind.TEMP and q.re.raw in self._spill_off \
+                        and not self._coupe("V2_NO_PLI_XX_DEST_ALLOUEE"):
+                    _m = self._mem_or_reg(q.re, False)
+                    if _m.startswith("(XSP"):
+                        self._emit(f"ld{TAB}{_m},{_dz}")
                 self._flags_reg = None
                 return
             if q.op in ("&", "|"):
-                self._load_u32_into(_acc, q.a1)
+                _dz = _acc
+                if q.re is not None and q.re.kind == OperandKind.TEMP \
+                        and not self._coupe("V2_NO_PLI_ET_OU_DEST"):
+                    _rr = self._ptr_reg.get(q.re.raw) or self.reg(q.re)
+                    _rx = _rr if _rr in self._XLOW16 else self._X_OF.get(_rr or "")
+                    if _rx:
+                        _dz = _rx
+                self._load_u32_into(_dz, q.a1)
+                if _dz != _acc or (q.re is not None and q.re.kind == OperandKind.TEMP
+                                   and not self._coupe("V2_NO_PLI_ET_OU_DEST")):
+                    self._loaded_base[_dz] = q.re.raw
+                    self._noter_tenu(_dz, q.re.raw)
+                    if q.re.raw in self._spill_off:
+                        _m = self._mem_or_reg(q.re, False)
+                        if _m.startswith("(XSP"):
+                            self._emit(f"ld{TAB}{_m},{_dz}")
                 self._flags_reg = None
                 return
         if a1_size4 and q.op in _ALU_REG:
@@ -18384,8 +20646,30 @@ class InstrSelector:
                             and (self._XLOW16[_a2x] not in ("IX", "IY", "IZ")
                                  or self._ixyz_libre(self._XLOW16[_a2x])):
                         _acc = _a2x
-            self._load_u32_into(_acc, q.a1)
-            bmem = self._emit_u32_mem_operand(q.a2)
+            _bmem_ech = None
+            if q.op in ("+", "&", "|", "^") and _acc != _a1x and _a2x in self._XLOW16 and _a2x != _acc \
+                    and _pos is not None and self._XLOW16.get(_acc) \
+                    and q.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL) and q.a1.raw != q.a2.raw \
+                    and q.a1.raw in self._spill_off and q.a1.raw not in self._ptr_reg \
+                    and self._spill_slot_size(q.a1.raw) >= 4 \
+                    and (self._type_size(self._op_type(q.a1)) or 0) == 4 \
+                    and not self._coupe("V2_NO_ACC_U32_ECHANGE_COMMUTATIF") \
+                    and self._r16_habite_reel(self._XLOW16[_acc], q) \
+                    and not self._r16_habite(self._XLOW16[_a2x], q) \
+                    and (self._x_prouve(q.a2) == _a2x
+                         or (q.a2.raw not in self._ptr_reg
+                             and self._X_OF.get(self.reg(q.a2) or "", self.reg(q.a2)) == _a2x)):
+                _iv2e = self.fl.intervals.get(q.a2.raw)
+                if _iv2e is not None and _iv2e.end <= _pos \
+                        and (self._XLOW16[_a2x] not in ("IX", "IY", "IZ")
+                             or self._ixyz_libre(self._XLOW16[_a2x])):
+                    _bmem_ech = f"(XSP+0x{self._spill_off[q.a1.raw] + self._arg_depth:x})"
+                    _acc = _a2x
+            if _bmem_ech is None:
+                self._load_u32_into(_acc, q.a1)
+                bmem = self._emit_u32_mem_operand(q.a2)
+            else:
+                bmem = _bmem_ech
             if bmem is not None:
                 self._emit(f"{_ALU_REG[q.op]}{TAB}{_acc},{bmem}")
             elif q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU,
@@ -18497,7 +20781,14 @@ class InstrSelector:
                     self._emit(f"{_ALU_REG[q.op]}{TAB}{_acc},{self._X_OF[r2]}")
                 elif r2 in self._X_OF and self._X_OF[r2] != _acc \
                         and (self._type_size(self._op_type(q.a2)) or 2) == 4 \
-                        and self._x_tient_copie(self._X_OF[r2], q.a2) \
+                        and (self._x_tient_copie(self._X_OF[r2], q.a2)
+                             or (not self._coupe("V2_NO_A2_U32_DEFINI_ENTIER")
+                                 and (lectures_perimees.defini_entier(self, self._X_OF[r2], q.a2.raw)
+                                      or (not self._coupe("V2_NO_A2_U32_DEFINI_MAILLON")
+                                          and any(lectures_perimees.defini_entier(self, self._X_OF[r2], m)
+                                                  for m in self._maillons_u32(q.a2)))))
+                             or (not self._coupe("V2_NO_A2_U32_RENDU")
+                                 and lectures_perimees.rendu_entier(self, self._X_OF[r2], q.a2.raw, q))) \
                         and not self._coupe("V2_NO_A2_U32_PROUVE_COPIE"):
                     self._emit(f"{_ALU_REG[q.op]}{TAB}{_acc},{self._X_OF[r2]}")
                 else:
@@ -18516,7 +20807,7 @@ class InstrSelector:
                                   or not self._operande_survit(self._XLOW16[x], q))),
                             _place or _ext)
                     _ext_lo = self._XLOW16[_ext]
-                    signed = self._signed_op(q.a2)
+                    signed = self._signe_etroit(q.a2)
                     if (self._type_size(self._op_type(q.a2)) or 2) == 1 \
                             and not self._coupe("V2_NO_PTR_PLUS_COURT_32"):
                         _b = self._BYTE_REG[_ext_lo]
@@ -18593,6 +20884,7 @@ class InstrSelector:
             if rd is None and q.re is not None \
                     and q.re.kind == OperandKind.TEMP:
                 rd = self._scratch_resultat_spille(q)
+                self._scratch_du_quad = (id(q), rd)
                 _sc = self._BYTE_REG.get(rd, rd) if self._is_byte(q.re) else rd
                 if q.re.raw in self._spill_off:
                     self._pending_post_store = (
@@ -18664,6 +20956,16 @@ class InstrSelector:
                         return
                 self._load_src_into(rd, q.a1)
                 a1r = rd
+        if q.re is not None and a1r in self._X_OF and _taille4(q.re) \
+                and q.re.raw not in self._spill_off \
+                and not _taille4(q.a1) and (q.a2 is None or not _taille4(q.a2)) \
+                and self._banque_r16(self.reg(q.re) or a1r) == self._banque_r16(a1r) \
+                and not self._coupe("V2_NO_BINOP_REG_ELARGI"):
+            _lu = [o for o in (q.a1, q.a2) if o is not None
+                   and o.kind not in (OperandKind.IMM_RAW, OperandKind.IMM_U,
+                                      OperandKind.IMM_L, OperandKind.IMM_LU)]
+            self._ext_apres = (id(q), self._X_OF[a1r],
+                               "exts" if any(self._signed_op(o) for o in _lu) else "extz")
         if q.op in ("+", "-") \
                 and q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW) \
                 and q.a2.index is not None \
@@ -18769,6 +21071,11 @@ class InstrSelector:
                         rd = _autre
                         _sc = self._BYTE_REG.get(_autre, _autre) if byte \
                             else _autre
+                _deja = self.__dict__.get("_scratch_du_quad")
+                if rd == "WA" and _deja and _deja[0] == id(q) and _deja[1] != "WA" \
+                        and not self._coupe("V2_NO_SCRATCH_MEME_CHOIX"):
+                    rd = _deja[1]
+                    _sc = self._BYTE_REG.get(rd, rd) if byte else rd
                 if q.re.raw in self._spill_off:
                     self._pending_post_store = (
                         self._spill_off[q.re.raw] + self._arg_depth, _sc)
@@ -18781,6 +21088,15 @@ class InstrSelector:
                     m2 = self._mem_or_reg(q.a2, byte)
                 except Exception:
                     m2 = None
+                if m2 is not None and not byte and m2.startswith("(XSP") \
+                        and (self._type_size(self._op_type(q.a2)) or 2) == 1 \
+                        and not self._coupe("V2_NO_ALU_CASE_OCTET"):
+                    _s2 = self._safe_scratch(evite=(target, self._XLOWS.get(target, target)), q=q)
+                    if _s2 in (None, target) or _s2 not in self._BYTE_REG:
+                        raise SelectError(f"octet en case sans registre libre : {q!r}")
+                    self._emit(f"ld{TAB}{self._BYTE_REG[_s2]},{m2}")
+                    self._emit(f"{'exts' if self._signed_op(q.a2) else 'extz'}{TAB}{_s2}")
+                    m2 = _s2
                 if m2 is not None and m2 != target:
                     self._emit(f"{_ALU_REG[q.op]}{TAB}{target},{m2}")
                     self._flags_reg = None
@@ -18986,18 +21302,35 @@ class InstrSelector:
         self._emit(f"{mnem}{TAB}{r},{r2_use}")
         self._flags_reg = r
 
+    def _x_travail(self, q) -> tuple:
+        def pris(x):
+            return self._r16_habite(self._XLOW16[x], q) or self._chaine_vivante_dans(x, q)
+        if self._coupe("V2_NO_TRAVAIL_XWA_HABITE") or not pris("XWA"):
+            return "XWA", False
+        lies = {self._banc_x(self._ptr_reg.get(o.raw) or self.reg(o) or "") for o in (q.a1, q.a2) if o is not None
+                and o.kind in (OperandKind.TEMP, OperandKind.LOCAL)}
+        x = next((x for x in ("XHL", "XDE", "XBC") if x not in lies and not pris(x)), None)
+        return (x, False) if x else ("XWA", True)
+
     def _emit_compound_logical_sym(self, q: Quad) -> None:
         sym = q.a1.name
         sz = self._type_size(self._op_type(q.a1)) or 2
         byte = sz == 1
         mnem_map = {"&=": "and", "|=": "or", "^=": "xor"}
         if sz == 4:
+            _xt, _pt = self._x_travail(q)
+            if _pt:
+                self._emit(f"push{TAB}{_xt}")
+                self._arg_depth += 4
             if q.a2.kind in (OperandKind.IMM_U, OperandKind.IMM_LU,
                              OperandKind.IMM_L, OperandKind.IMM_RAW):
-                self._emit(f"ld{TAB}XWA,0x{(q.a2.index or 0) & 0xFFFFFFFF:x}")
+                self._emit(f"ld{TAB}{_xt},0x{(q.a2.index or 0) & 0xFFFFFFFF:x}")
             else:
-                self._load_u32_into("XWA", q.a2)
-            self._emit(f"{mnem_map[q.op]}{TAB}({sym}),XWA")
+                self._load_u32_into(_xt, q.a2)
+            self._emit(f"{mnem_map[q.op]}{TAB}({sym}),{_xt}")
+            if _pt:
+                self._arg_depth -= 4
+                self._emit(f"pop{TAB}{_xt}")
             self._flags_reg = None
             return
         mnem = mnem_map[q.op] + ("b" if byte else "w")
@@ -19128,6 +21461,11 @@ class InstrSelector:
             r = "A" if byte else "WA"
             if r2 in ("WA", "A", "W") or self._SUB_TO_X.get(r2) == "XWA":
                 libre = self._reg_libre_sur_intervalle(q.a2.raw, {"WA"})
+                if (libre is None or self._banque_r16(libre) in ("IX", "IY", "IZ")) \
+                        and not (not byte and self._operand_is_byte(q.a2)) and not self._coupe("V2_NO_COMPOSE_SRC_WA_DIRECT"):
+                    self._emit(f"{'add' if q.op == '+=' else 'sub'}{TAB}{addr},{r}")
+                    self._flags_reg = None
+                    return
                 if libre is not None:
                     src = self._BYTE_REG.get(r2, r2) if byte else r2
                     dst = self._BYTE_REG.get(libre, libre) if byte else libre
@@ -19506,12 +21844,32 @@ class InstrSelector:
                 self._emit(f"{'exts' if signed else 'extz'}{TAB}{xreg}")
                 self._loaded_base[xreg] = q.re.raw
             return
+        if sb <= 2 and sa == 4 and b.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                and a.kind == OperandKind.TEMP and not self._coupe("V2_NO_INDEX_COURT_ETENDU"):
+            _la = self._facteur_lieu(a)
+            if _la is not None and _la != ("X", xreg):
+                a, b, sa, sb = b, a, sb, sa
+            elif _la is not None and sb == 2:
+                _rbc = self.reg(b)
+                _xbc = self._ptr_reg.get(b.raw) or self._X_OF.get(_rbc)
+                if _xbc in self._XLOW16 and _xbc != xreg \
+                        and not self._operande_survit(self._XLOW16[_xbc], q):
+                    self._emit(f"{'exts' if self._signed_op(b) else 'extz'}{TAB}{_xbc}")
         rb = self.reg(b)
         xb = self._X_OF.get(rb, rb)
+        _ld_a = self._load_u32_into
+        if sa == 2 and a.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                and self._ptr_reg.get(a.raw) in self._XLOW16 \
+                and xreg in self._XLOW16 \
+                and not self._coupe("V2_NO_INDEX16_X_ETENDU"):
+            _sa_sig = self._signed_op(a)
+            def _ld_a(x, s, _o=self._load_u32_into):
+                _o(x, s)
+                self._emit(f"{'exts' if _sa_sig else 'extz'}{TAB}{x}")
         if b.kind == OperandKind.SYMBOL and b.name \
                 and (self._type_size(self._op_type(b)) or 2) == 4 \
                 and not self._coupe("V2_NO_ADD_PTR_GLOBAL"):
-            self._load_u32_into(xreg, a)
+            _ld_a(xreg, a)
             self._emit(f"add{TAB}{xreg},({b.name})")
             self._loaded_base[xreg] = q.re.raw if q.re is not None else None
             self._flags_reg = None
@@ -19527,14 +21885,14 @@ class InstrSelector:
                 and not (xb in self._XLOW16 and xb != xreg
                          and not self._coupe("V2_NO_ADD_SPILL_SI_TENU"))
                 and not self._coupe("V2_NO_ADD_PTR_INDEX_SPILL")):
-            self._load_u32_into(xreg, a)
+            _ld_a(xreg, a)
             self._emit(f"add{TAB}{xreg},(XSP+0x{self._spill_off[b.raw] + self._arg_depth:x})")
             self._loaded_base[xreg] = q.re.raw if q.re is not None else None
             self._flags_reg = None
             return
         if xb not in self._XLOW16 or xb == xreg:
             raise SelectError(f"ptr add reg+reg non géré: {a.raw}+{b.raw}")
-        self._load_u32_into(xreg, a)
+        _ld_a(xreg, a)
         self._emit(f"add{TAB}{xreg},{xb}")
         self._loaded_base[xreg] = q.re.raw if q.re is not None else None
 
@@ -19544,6 +21902,8 @@ class InstrSelector:
                   "XIX": "IXL", "XIY": "IYL", "XIZ": "IZL"}
 
     def _load_u32_into(self, xreg: str, src: Operand) -> None:
+        if src.raw in self.__dict__.get("_maisons_vides", ()):
+            self.__dict__.setdefault("_maisons_lues", set()).add(src.raw)
         if src.kind == OperandKind.TEMP and src.raw in self._frame_addr \
                 and src.raw not in self._indexed_addr \
                 and not self._coupe("V2_NO_CADRE_VERS_X"):
@@ -19816,6 +22176,8 @@ class InstrSelector:
             q = self._def_by_temp.get(cur.raw)
             if q is None or q.op != "=" or q.a1.kind != OperandKind.TEMP:
                 return None
+            if self._temp_multi_def(cur.raw) and not self._coupe("V2_NO_MUL_ELARGI_MULTI_DEF"):
+                return None
             if q.a2.kind == OperandKind.DEREF:
                 if not self._coupe("V2_NO_MUL_ELARGI_DEREF") \
                         and largeur == 2 \
@@ -19827,6 +22189,89 @@ class InstrSelector:
                 return None
             chaine.append(q)
             cur = q.a2
+
+    def _facteur_16(self, op) -> str:
+        for _ in range(8):
+            if op is None:
+                return ""
+            if op.kind in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW):
+                v = op.index
+                if v is None:
+                    return ""
+                if v > 0x7FFFFFFF:
+                    v -= 1 << 32
+                return ("s" if -0x8000 <= v <= 0x7FFF else "") + ("u" if 0 <= v <= 0xFFFF else "")
+            t = self._deref_value_size(op) if op.kind == OperandKind.DEREF else self._type_size(self._op_type(op))
+            if t == 1:
+                _d1 = self._def_by_temp.get(op.raw) if op.kind == OperandKind.TEMP else None
+                if _d1 is not None and _d1.op in ("*", "<<"):
+                    return ""
+                return "s" if self._signed_op(op) else "su"
+            if t == 2:
+                return "s" if self._signed_op(op) else "u"
+            if t != 4 or op.kind != OperandKind.TEMP or self._temp_multi_def(op.raw):
+                return ""
+            q = self._def_by_temp.get(op.raw)
+            if q is None or q.op != "=" or q.a2 is None:
+                return ""
+            op = q.a2
+        return ""
+
+    def _facteur_lieu(self, op):
+        if op is None:
+            return None
+        if op.kind in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW):
+            return ("I", op.index & 0xFFFF)
+        if op.kind != OperandKind.TEMP or op.raw in self._frame_addr or op.raw in self._indexed_addr \
+                or self._type_size(self._op_type(op)) != 4:
+            return None
+        if op.raw in self._ptr_reg:
+            x = self._ptr_reg[op.raw]
+            if self._jointure_sans_preuve(op, x) or self._maillon_range_sans_preuve(op, x):
+                return ("M", f"(XSP+0x{self._spill_off[op.raw] + self._arg_depth:x})")
+            return ("X", x) if x in self._XLOWS else None
+        r = self.reg(op)
+        if r is not None:
+            x = r if r in self._XLOWS else self._X_OF.get(r)
+            return ("X", x) if x in self._XLOWS else None
+        if op.raw in self._spill_off:
+            return ("M", f"(XSP+0x{self._spill_off[op.raw] + self._arg_depth:x})")
+        return None
+
+    def _mul_16x16_sur_place(self, q: Quad) -> bool:
+        if q.re is None or q.re.kind != OperandKind.TEMP or self._type_size(self._op_type(q.re)) != 4:
+            return False
+        f1, f2 = self._facteur_16(q.a1), self._facteur_16(q.a2)
+        mm = "muls" if "s" in f1 and "s" in f2 else "mul" if "u" in f1 and "u" in f2 else None
+        if mm is None:
+            return False
+        l1, l2 = self._facteur_lieu(q.a1), self._facteur_lieu(q.a2)
+        if l1 is None or l2 is None or l1[0] == "I" == l2[0]:
+            return False
+        if l1[0] == "I" or (l1[0] == "M" and l2[0] == "X"):
+            l1, l2 = l2, l1
+
+        def libre(x):
+            b = self._XLOWS[x]
+            return not (self._r16_habite(b, q) or self._operande_survit(b, q))
+        cand = []
+        r = self.alloc.mapping.get(q.re.raw)
+        if r is not None:
+            cand.append(self._X_OF.get(self._SUB_TO_X.get(r, r), r))
+        cand += [lx[1] for lx in (l1, l2) if lx[0] == "X"] + ["XWA", "XHL", "XBC", "XDE"]
+        dst = next((x for x in cand if x in self._XLOWS and libre(x)), None)
+        if dst is None:
+            return False
+        if l2 == ("X", dst):
+            l1, l2 = l2, l1
+        lo = self._XLOWS[dst]
+        if l1 != ("X", dst):
+            self._emit(f"ld{TAB}{lo},{self._XLOWS[l1[1]] if l1[0] == 'X' else l1[1]}")
+        src = self._XLOWS[l2[1]] if l2[0] == "X" else l2[1] if l2[0] == "M" else f"0x{l2[1]:x}"
+        self._emit(f"{mm}{TAB}{dst},{src}")
+        self._noter_resultat_u32(q, dst)
+        self._flags_reg = None
+        return True
 
     def _registre_redonne(self, reg: str, mort: int, pos: int, exclus: set) -> bool:
         fam = next((f for f in _FAMILLE_X.values() if reg in f), {reg})
@@ -19858,6 +22303,11 @@ class InstrSelector:
                     continue
                 s1, c1 = r1
                 s2, c2 = r2
+                if etroit == 1 and not self._coupe("V2_NO_MUL_OCTET_PRODUIT") \
+                        and any(c and s.kind == OperandKind.TEMP
+                                and (_dq := self._def_by_temp.get(s.raw)) is not None
+                                and _dq.op == "*" for s, c in (r1, r2)):
+                    continue
                 if not self._coupe("V2_NO_MUL_ELARGI_SIGNE_SOURCES"):
                     _bas = self._mul_elargi_bas
                     _sg1 = _bas[s1.raw] if s1.raw in _bas else self._signed_op(s1)
@@ -19874,6 +22324,14 @@ class InstrSelector:
                         if hasattr(self, "_pos_of_item") else None
                     _court = False
                     _absorbes = {c.a1.raw for c in (*c1, *c2)} | {s1.raw, s2.raw}
+                    if s1.raw != s2.raw and s1.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                            and s2.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                            and not self._coupe("V2_NO_MUL_ELARGI_FACTEURS_MEME_REG"):
+                        _rs1, _rs2 = self.reg(s1), self.reg(s2)
+                        if _rs1 is not None and _rs2 is not None \
+                                and _rs2 in next((f for f in _FAMILLE_X.values() if _rs1 in f), {_rs1}) \
+                                and (_rs1 == _rs2 or not {_rs1, _rs2} <= set("AWCBEDLH")):
+                            _court = True
                     for _s in (s1, s2):
                         if _s.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
                                 and self.reg(_s) is not None:
@@ -19895,6 +22353,24 @@ class InstrSelector:
                                                     isinstance(_it, Quad)
                                                     and _it.op in ("/", "%", "*", "<<", ">>")):
                                                 _court = True
+                    if not _court and _pq is not None \
+                            and not self._coupe("V2_NO_MUL_ELARGI_CASE_REDONNEE"):
+                        for _s in (s1, s2):
+                            _o = self._spill_off.get(_s.raw) \
+                                if _s.kind == OperandKind.TEMP else None
+                            _iv = self.fl.intervals.get(_s.raw)
+                            if _o is None or _iv is None or _iv.end >= _pq:
+                                continue
+                            _t = self._spill_slot_size(_s.raw) or 2
+                            for _v, _o2 in self._spill_off.items():
+                                if _v == _s.raw:
+                                    continue
+                                _t2 = self._spill_slot_size(_v) or 2
+                                _iv2 = self.fl.intervals.get(_v)
+                                if _o2 < _o + _t and _o < _o2 + _t2 and _iv2 is not None \
+                                        and _iv2.start < _pq and _iv2.end > _iv.end:
+                                    _court = True
+                                    break
                     if _court:
                         continue
                 dst = self.reg(q.re)
@@ -20107,6 +22583,9 @@ class InstrSelector:
         if not sx or sx == dx or src.raw in self._ptr_offset:
             return
         bancs = {dx, self._XLOW16.get(dx, dx)}
+        if self._type_size(self._op_type(src)) == 1 and not self._coupe("V2_NO_COPIE_CHAINE_OCTET"):
+            _b16 = self._XLOW16.get(dx, dx)
+            bancs.add(self._BYTE_REG.get(_b16) or {"IX": "IXL", "IY": "IYL", "IZ": "IZL"}.get(_b16, dx))
         for l in self.out[n0:]:
             corps = l.split(";")[0].strip()
             if corps and corps.split()[0] in ("ld", "lda") \
@@ -20140,6 +22619,22 @@ class InstrSelector:
         if self.out and self.out[-1].strip().replace("\t", " ") \
                 == f"ld (XSP+0x{off:x}),{src}":
             return
+        _dec = self._ptr_offset.get(raw, 0)
+        if _dec and src == x and self._ptr_reg.get(raw) == x \
+                and not self._coupe("V2_NO_RANGE_DECALAGE_DIFFERE"):
+            _b = self._loaded_base.get(x)
+            _chez_lui = _b is not None and _b != raw and (
+                self._ptr_reg.get(_b) == x
+                or self._banque_r16(self.alloc.mapping.get(_b) or "") == self._XLOWS.get(x))
+            self._emit(f"add{TAB}{x},0x{_dec:x}")
+            self._emit(f"ld{TAB}(XSP+0x{off:x}),{x}")
+            if _chez_lui:
+                self._emit(f"sub{TAB}{x},0x{_dec:x}")
+            else:
+                self._ptr_offset.pop(raw, None)
+                self._loaded_base[x] = raw
+            self._flags_reg = None
+            return
         self._emit(f"ld{TAB}(XSP+0x{off:x}),{src}")
 
     _OPS_ECRIT_A1 = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
@@ -20165,6 +22660,19 @@ class InstrSelector:
         if self._operand_is_byte(src):
             return not self._signed_op(src)
         return self._octet_elargi(src, prof + 1)
+
+    def _elargi_de_produit(self, op) -> bool:
+        for _ in range(6):
+            defs = self._defs_temps.get(op.raw, [])
+            if len(defs) != 1:
+                return False
+            if defs[0].op == "*":
+                return True
+            if defs[0].op != "=" or defs[0].a2 is None \
+                    or defs[0].a2.kind != OperandKind.TEMP:
+                return False
+            op = defs[0].a2
+        return False
 
     def _definis_par(self, q: Quad) -> list:
         d = []
@@ -20272,6 +22780,11 @@ class InstrSelector:
                     rr == x or self._X_OF.get(rr) == x
                     or self._SUB_TO_X.get(rr) == x):
                 return False
+        if not self._coupe("V2_NO_LIBRE_ICI_DETOUR"):
+            for v, rr in self._temp_override.items():
+                if v not in lies and _vit(v) and (rr == x or self._X_OF.get(rr) == x
+                                                  or self._SUB_TO_X.get(rr) == x):
+                    return False
         return not any(xx == x and tv not in lies and _vit(tv)
                        for tv, xx in self._ptr_reg.items())
 
@@ -20337,9 +22850,26 @@ class InstrSelector:
         pq = self._pos_of_item.get(id(q))
         if bq is None or pq is None:
             return False
+        apres = set()
+        if not self._coupe("V2_NO_ABRI_XWA_BOUCLE"):
+            succ = {b.bid: list(b.succ) for b in blocs}
+            pile = list(succ.get(bq, ()))
+            while pile:
+                s = pile.pop()
+                if s not in apres:
+                    apres.add(s)
+                    pile += succ.get(s, ())
+        _boucle = {v for v in vivants if any(v in self.fl.live_in.get(b, ()) for b in apres)} if bq in apres else set()
         for b in blocs:
             for it in b.items:
                 p = self._pos_of_item.get(id(it))
+                if p is not None and p <= pq and _boucle and b.bid in apres and bq not in dom.get(b.bid, set()) \
+                        or p is not None and p <= pq and _boucle and b.bid == bq:
+                    for o in ((it.a1, it.a2) if isinstance(it, Quad) else (
+                            (it.arg,) if isinstance(it, CallArg) else ((it.cond,) if isinstance(it, Branch) else ()))):
+                        if o is not None and (o.base.raw if o.kind == OperandKind.DEREF and o.base is not None
+                                              else o.raw) in _boucle:
+                            return False
                 if p is None or p <= pq:
                     continue
                 ops = (it.a1, it.a2) if isinstance(it, Quad) else (
@@ -20366,6 +22896,8 @@ class InstrSelector:
                 continue
             iv = self.fl.intervals.get(tv)
             if iv is not None and iv.start < pos < iv.end:
+                if self._temp_multi_def(tv) and not self._coupe("V2_NO_ABRI_XWA_JONCTION_MORTE") and self._morte_partout(tv, q):
+                    continue
                 vivants.append(tv)
         if not _genv("V2_NO_ABRI_ALLOC_WA"):
             for v, r in self.alloc.mapping.items():
@@ -20427,6 +22959,7 @@ class InstrSelector:
             self.out.insert(ins, f"\tld\t{libre},XWA")
             for tv in vivants:
                 self._ptr_reg[tv] = libre
+                self._entier_demenage(tv, libre)
                 self.__dict__.setdefault("_chaines_abritees", {})[tv] = libre
             lb = getattr(self, "_loaded_base", None)
             if lb is not None and lb.get("XWA") is not None:
@@ -20437,6 +22970,7 @@ class InstrSelector:
             self._noter_tenu(libre, _t_xwa[0])
         for tv in vivants:
             self._ptr_reg[tv] = libre
+            self._entier_demenage(tv, libre)
             self.__dict__.setdefault("_chaines_abritees", {})[tv] = libre
         lb = getattr(self, "_loaded_base", None)
         if lb is not None and lb.get("XWA") is not None:
@@ -20583,9 +23117,17 @@ class InstrSelector:
                     self._flags_reg = None
                     return
                 if q.op == "/" and n >= 2 and (n & (n - 1)) == 0 and not signed:
-                    self._load_u32_into("XHL", q.a1)
-                    self._emit(f"srl{TAB}0x{n.bit_length() - 1:x},XHL")
-                    self._noter_resultat_u32(q, "XHL")
+                    _xd = "XHL"
+                    if self._r16_habite("HL", q) and not self._coupe("V2_NO_DIV_PUISSANCE2_BANC"):
+                        _ra = self._banc_x(self.reg(q.re) or "")
+                        _xd = next((x for x in (_ra, "XWA", "XBC", "XDE") if x in self._XLOWS and x != "XHL"
+                                    and not self._r16_habite(self._XLOW16[x], q)
+                                    and not self._chaine_vivante_dans(x, q)), None)
+                        if _xd is None:
+                            raise SelectError(f"division par 2^k : aucun banc libre : {q!r}")
+                    self._load_u32_into(_xd, q.a1)
+                    self._emit(f"srl{TAB}0x{n.bit_length() - 1:x},{_xd}")
+                    self._noter_resultat_u32(q, _xd)
                     self._flags_reg = None
                     return
                 if q.op == "/" and n >= 2 and (n & (n - 1)) == 0 and signed \
@@ -20652,6 +23194,9 @@ class InstrSelector:
                         self._noter_resultat_u32(q, "XHL")
                     self._flags_reg = None
                     return
+            if q.op == "*" and not self._coupe("V2_NO_AIDE_MUL_16X16") \
+                    and not self._coupe("V2_NO_MUL_16X16_SUR_PLACE") and self._mul_16x16_sur_place(q):
+                return
             _abris = [] if self._coupe("V2_NO_ABRI_AIDE32") else [
                 x for b, x in (("BC", "XBC"), ("DE", "XDE"))
                 if self._r16_habite(b, q) or self._operande_survit(b, q)]
@@ -20691,6 +23236,13 @@ class InstrSelector:
                     self._emit(f"push{TAB}XWA")
                     self._emit(f"ld{TAB}XWA,XBC")
                     self._emit(f"pop{TAB}XBC")
+                elif q.a1 is not None and q.a1.kind == OperandKind.DEREF and "XBC" in self._deref_addr(q.a1.base) \
+                        and not self._coupe("V2_NO_DIVISE_DEREF_XBC"):
+                    if re.search(r"XWA|\+WA", self._deref_addr(q.a1.base)):
+                        raise SelectError(f"aide 32 bits : adresse et diviseur croisés : {q!r}")
+                    self._emit(f"push{TAB}XWA")
+                    self._emit(f"ld{TAB}XWA,{self._deref_addr(q.a1.base)}")
+                    self._emit(f"pop{TAB}XBC")
                 else:
                     self._emit(f"ld{TAB}XBC,XWA")
                     self._load_u32_into("XWA", q.a1)
@@ -20727,10 +23279,21 @@ class InstrSelector:
                     _aide_inline = True
                 else:
                     self._load_u32_into("XBC", q.a2)
+            if q.op == "*" and not _aide_inline and not self._coupe("V2_NO_AIDE_MUL_16X16"):
+                _f1, _f2 = self._facteur_16(q.a1), self._facteur_16(q.a2)
+                _mm = "muls" if "s" in _f1 and "s" in _f2 else "mul" if "u" in _f1 and "u" in _f2 else None
+                if _mm:
+                    self._emit(f"{_mm}{TAB}XWA,BC")
+                    self._emit(f"ld{TAB}XHL,XWA")
+                    _aide_inline = True
             if not _aide_inline:
                 helper = {"*": "C9H_mullu", "/": "C9H_divlu",
                           "%": "C9H_remlu"}[q.op]
-                if self._op_type(q.a1) == 8:
+                _signe32 = self._op_type(q.a1) == 8
+                if not _signe32 and not self._coupe("V2_NO_AIDE32_SIGNE_DEREF"):
+                    _ts = (self._deref_type(q.a1), self._deref_type(q.a2))
+                    _signe32 = 9 not in _ts and (8 in _ts or self._deref_type(q.re) == 8)
+                if _signe32:
                     helper = {"*": "C9H_mulls", "/": "C9H_divls",
                               "%": "C9H_remls"}[q.op]
                 if helper not in self.externs:
@@ -20780,6 +23343,8 @@ class InstrSelector:
             self._abri_xwa_actif = True
             _lb_xwa = self._loaded_base.get("XWA")
             _tenu_xwa = self._x_tenu.get("XWA")
+            _frais_xwa = (_tenu_xwa is not None and not self._coupe("V2_NO_ABRI_XWA_TENU")
+                          and self._x_ecrit.get("XWA", 0) == _tenu_xwa[1])
             try:
                 emettre(q)
                 _ps = getattr(self, "_pending_post_store", None)
@@ -20794,6 +23359,8 @@ class InstrSelector:
                 self._loaded_base["XWA"] = _lb_xwa
                 if _tenu_xwa is not None and _tenu_xwa[0] == _lb_xwa:
                     self._noter_tenu("XWA", _lb_xwa)
+            if _frais_xwa:
+                self._noter_tenu("XWA", _tenu_xwa[0])
             return
         emettre(q)
 
@@ -20953,6 +23520,8 @@ class InstrSelector:
                         self._emit(f"ld{TAB}WA,{a1r}")
                     elif a1r is None:
                         self._load_src_into("WA", q.a1)
+                    if self._is_byte(q.a1) and not self._coupe("V2_NO_DECALAGE_SPILL_OCTET"):
+                        self._emit(f"extz{TAB}WA")
                     self._emit(f"srl{TAB}0x{n.bit_length() - 1:x},WA")
                     self._emit(f"ld{TAB}{self._mem_or_reg(q.re, False)},WA")
                     self._flags_reg = None
@@ -21082,7 +23651,8 @@ class InstrSelector:
             or self._signed_op(q.re)
         def _octet_ns(o):
             if self._octet_elargi(o):
-                return True
+                return not self._elargi_de_produit(o) \
+                    or self._coupe("V2_NO_MUL_OCTET_PRODUIT")
             _kinds = (OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM) \
                 if self._coupe("V2_NO_MUL_OCTETS_GLOBAUX") else \
                 (OperandKind.TEMP, OperandKind.LOCAL, OperandKind.PARAM, OperandKind.SYMBOL)
@@ -21506,7 +24076,9 @@ class InstrSelector:
                              or self.reg(_b1) in ("WA", "XWA"))
                         and self._vivant_apres(q, _b1.raw) is False
                         and not self._coupe("V2_NO_COMPTEUR_AVANT_BASE_WA"))
-            if (self.reg(q.a1) in ("A", "WA", "XWA") or _base_wa) \
+            _v1 = self._ptr_reg.get(q.a1.raw) == "XWA" and q.a1.kind in (OperandKind.TEMP, OperandKind.LOCAL) \
+                and not self._coupe("V2_NO_DECALAGE_VALEUR_WA_COMPTE")
+            if (self.reg(q.a1) in ("A", "WA", "XWA") or _base_wa or _v1) \
                     and not self._coupe("V2_NO_COMPTEUR_AVANT_VALEUR_WA"):
                 self._emit(f"push{TAB}{self._XLOW16[_fam(_r2)]}")
                 self._arg_depth += 2
@@ -21554,6 +24126,8 @@ class InstrSelector:
             shift_target = self._X_OF[rr]
         lbl = _lbl_fin
         no_epi = not self.alloc.callee_saved_used and not self.fn.is_interrupt
+        if (self._frame_size or self._frame_pending_args) and not self._coupe("V2_NO_RET_Z_CADRE"):
+            no_epi = False
         _ret_z_ok = True
         if not self._coupe("V2_NO_RET_Z_REGISTRE_RETOUR"):
             _rq = self._quad_retour_de(q)
@@ -21640,6 +24214,8 @@ class InstrSelector:
         if pos is None or iv is None:
             return None
         lies = {o.raw for o in (q.a1, q.a2, q.re) if o is not None}
+        if not self._coupe("V2_NO_X_VIE_DETOUR"):
+            exclus = set(exclus) | self._bancs_detournes(q, pos)
         for x, lo in (("XDE", "DE"), ("XHL", "HL"), ("XBC", "BC"),
                       ("XIX", "IX"), ("XIY", "IY"), ("XIZ", "IZ")):
             if lo in exclus or lo in (iv.forbidden or ()):
@@ -21679,6 +24255,8 @@ class InstrSelector:
                 continue
             occupants.append((v, r))
         occupants += list(self._ptr_reg.items())
+        if r16 is not None and banc in self._bancs_detournes(q, pos):
+            return True
         for v, br in getattr(self, "_indexed_addr", {}).items():
             for r in br:
                 occupants.append((v, r))
@@ -21777,7 +24355,37 @@ class InstrSelector:
             if iv is not None and iv.start < pos < iv.end \
                     and self._loaded_base.get(x) == t:
                 return True
+        if self._coupe("V2_NO_CHAINE_VIVANTE_ANTERIEURE"):
+            return False
+        if self._chaine_bloc_anterieur(x, q) is not None:
+            return True
+        for t, frais in ((self._x_tenu.get(x), self._x_ecrit.get(x, 0)),
+                         (self.__dict__.get("_champ_dans_x", {}).get(x),
+                          self.__dict__.get("_x_ecrit_reel", {}).get(x, 0))):
+            if t is not None and t[1] == frais and t[0] not in lies and self._ptr_reg.get(t[0]) == x \
+                    and (iv := self.fl.intervals.get(t[0])) is not None and iv.start < pos < iv.end:
+                return True
         return False
+
+    def _maillon_hors_resident(self, x: str, q: Quad) -> str:
+        if self._coupe("V2_NO_SHIFT_CHAINE_RESIDENT") or not self._resident_alloc(self._XLOW16[x], q) \
+                or self._occupants_morts_ici(x, q):
+            return x
+        pris = {self._XLOW16[x]}
+        for o in (q.a1, q.a2, q.re):
+            for r in (self.alloc.mapping.get(o.raw), self._ptr_reg.get(o.raw)) if o is not None else ():
+                if r is not None:
+                    pris.add(self._banque_r16(self._XLOWS.get(r, r)))
+        neuf = self._x_libre_sur_vie(q, pris)
+        if neuf is None:
+            neuf = self._xreg_libre_chaine(x, q)
+            if neuf is None or self._XLOW16[neuf] in pris:
+                neuf = self._X_OF.get(self._banque_r16(self.alloc.mapping.get(q.re.raw) or ""))
+            if neuf is None or neuf == x or (self._chaine_vivante_dans(neuf, q)
+                                             and not self._coupe("V2_NO_MAILLON_CHEZ_VIVANT")):
+                raise SelectError(f"maillon : X-reg habité, aucun libre: {q!r}")
+        self._ptr_reg[q.re.raw] = neuf
+        return neuf
 
     def _xreg_libre_chaine(self, xreg: str, q: Quad):
         return next((x for x in ("XDE", "XBC", "XHL", "XWA", "XIY", "XIZ", "XIX")
@@ -21800,6 +24408,8 @@ class InstrSelector:
             if _p not in lies:
                 return True
         occupants = list(self.alloc.mapping.items()) + list(self._ptr_reg.items())
+        if banc in self._bancs_detournes(q, pos):
+            return True
         if not _genv("V2_NO_HABITE_CHAINE_INDEXEE"):
             for v, br in getattr(self, "_indexed_addr", {}).items():
                 for r in br:
@@ -21812,6 +24422,11 @@ class InstrSelector:
                 return True
         return False
 
+    def _x_a_la_case(self, raw: str, xreg: str) -> str:
+        if self._spill_slot_size(raw) >= 4 or self._coupe("V2_NO_ABRI_CASE_LARGEUR"):
+            return xreg
+        return self._XLOW16.get(xreg, xreg)
+
     def _abriter_base_vivante(self, xreg: str, q) -> None:
         _tenu = self._loaded_base.get(xreg)
         _mien = q.re.raw if q.re is not None else None
@@ -21820,9 +24435,15 @@ class InstrSelector:
             _t = self._x_tenu.get(xreg)
             _pq0 = self._pos_of_item.get(id(q))
             _iv0 = self.fl.intervals.get(_tenu)
+            _demenage = (_iv0 is not None and _pq0 is not None and _iv0.end > _pq0
+                         and self._ptr_reg.get(_tenu) not in (None, xreg)
+                         and not self._coupe("V2_NO_ABRI_DEST_DEMENAGE"))
+            _demenage = _demenage or (_iv0 is not None and _pq0 is not None and _iv0.end > _pq0
+                                      and self._ptr_reg.get(_tenu) is None
+                                      and not self._coupe("V2_NO_ABRI_COPIE_DE_CASE"))
             if _t is not None and _t[0] != _tenu and self._x_ecrit.get(xreg, 0) == _t[1] \
                     and self._ptr_reg.get(_t[0]) == xreg and _pq0 is not None \
-                    and _iv0 is not None and _iv0.end <= _pq0:
+                    and _iv0 is not None and (_iv0.end <= _pq0 or _demenage):
                 _iv1 = self.fl.intervals.get(_t[0])
                 if _iv1 is not None and _iv1.end > _pq0:
                     _tenu = None
@@ -21832,6 +24453,20 @@ class InstrSelector:
                     and self._ptr_reg.get(_t[0]) == xreg:
                 _tenu = _t[0]
                 _frais = True
+        _pqa = self._pos_of_item.get(id(q))
+        _iva = self.fl.intervals.get(_tenu) if _tenu is not None else None
+        _anterieur = None
+        if _pqa is not None and (_tenu is None or _iva is None or _iva.end <= _pqa
+                                 or self._ptr_reg.get(_tenu) != xreg):
+            _anterieur = self._chaine_bloc_anterieur(xreg, q)
+            if _anterieur is not None:
+                _tenu, _frais = _anterieur, True
+            elif not self._coupe("V2_NO_ABRI_CHAMP_ELIDE"):
+                _ch = self.__dict__.get("_champ_dans_x", {}).get(xreg)
+                _ivc = self.fl.intervals.get(_ch[0]) if _ch is not None else None
+                if _ivc is not None and _ivc.end > _pqa and self._ptr_reg.get(_ch[0]) == xreg \
+                        and self.__dict__.get("_x_ecrit_reel", {}).get(xreg, 0) == _ch[1]:
+                    _tenu, _frais = _ch[0], True
         if _tenu is not None and _tenu != _mien \
                 and self._ptr_reg.get(_tenu) == xreg \
                 and (_frais or self._loaded_base.get(xreg) == _tenu) \
@@ -21870,14 +24505,36 @@ class InstrSelector:
                     self._loaded_base[_lib] = _tenu
                 elif _off is not None and not _hors_bloc and _tenu not in getattr(
                         self, "_frame_temp_off", {}):
+                    if self._ptr_offset.get(_tenu) and not self._coupe("V2_NO_ABRI_CASE_DECALAGE"):
+                        self._emit(f"add{TAB}{xreg},0x{self._ptr_offset[_tenu] & 0xFFFFFFFF:x}")
+                        self._ptr_offset[_tenu] = 0
                     self._emit(f"ld{TAB}(XSP+0x"
-                               f"{_off + self._arg_depth:x}),{xreg}")
+                               f"{_off + self._arg_depth:x}),{self._x_a_la_case(_tenu, xreg)}")
                     self._ptr_reg.pop(_tenu, None)
                 else:
                     _fin = self._fin_occupation_x(xreg, _tenu, _pq, _ivt.end)
+                    if (_anterieur is not None or _hors_bloc) \
+                            and not self._coupe("V2_NO_ABRI_CHAINE_BLOC_ANTERIEUR"):
+                        _fb = next((max((self._pos_of_item[id(_it)] for _it in _bb.items
+                                         if id(_it) in self._pos_of_item), default=None)
+                                    for _bb in self.cfg.blocks if any(_it is q for _it in _bb.items)), None)
+                        _fin2 = self._fin_occupation_x(xreg, _tenu, _pq, _ivt.end, _fb) \
+                            if _fb is not None else None
+                        if _fin2 is not None and _fin2 < _fb:
+                            _fin = _fin2
+                    if _fin is not None and _pq is not None and not self._coupe("V2_NO_ABRI_PAS_SUR_ARGUMENT") \
+                            and any(not isinstance(_it, Quad) and _pq < self._pos_of_item.get(id(_it), -1) <= _fin
+                                    for _bb in self.cfg.blocks for _it in _bb.items
+                                    if isinstance(_it, (CallArg, Call))):
+                        if q.op == "=" and q.a2 is not None and q.a2.raw == _tenu and _mien is not None \
+                                and all(isinstance(_it, CallArg) for _it, _o in self._lecteurs_temps().get(_mien, ())):
+                            return
+                        _fin = None
                     if _fin is None or getattr(self, "_precopie_en_pile", None) \
                             or not self._trajet_sans_lecture(_tenu, q, _fin):
-                        if not getattr(self, "_gc_flag", False):
+                        if getattr(self, "_gc_flag", False) and self._refaire_a_l_usage(_tenu, q):
+                            pass
+                        elif not getattr(self, "_gc_flag", False):
                             raise SelectError(
                                 f"base vivante {_tenu} écrasée par {q!r} (aucun abri)")
                         elif _genv("V2_SONDE_ABRI_MANQUE"):
@@ -21887,6 +24544,84 @@ class InstrSelector:
                         self._emit(f"push{TAB}{xreg}")
                         self._arg_depth += 4
                         self._precopie_en_pile = (_tenu, xreg, _fin, _mien)
+                        self._precopie_preuve = ((self._loaded_base.get(xreg),) if _anterieur is not None
+                                                 else None)
+
+    def _x_reellement_libre(self, q):
+        pos, ivr = self._pos_of_item.get(id(q)), self.fl.intervals.get(q.re.raw)
+        if pos is None or ivr is None:
+            return None
+        pris = set(self._bancs_params_hoistes()) | set(self._bancs_detournes(q, pos))
+        for x in ("XBC", "XDE", "XHL"):
+            lo = self._XLOW16[x]
+            if lo in pris or self._r16_habite_reel(lo, q) or self._chaine_vivante_dans(x, q):
+                continue
+            for v in {*self.alloc.mapping, *self._ptr_reg}:
+                r = self._ptr_reg.get(v) or self.alloc.mapping.get(v)
+                iv = self.fl.intervals.get(v)
+                if v != q.re.raw and r is not None and iv is not None and self._banque_r16(self._XLOWS.get(r, r)) == lo \
+                        and iv.start <= ivr.end and iv.end >= pos:
+                    break
+            else:
+                return x
+        return None
+
+    def _refaire_a_l_usage(self, raw: str, q) -> bool:
+        if self._coupe("V2_NO_BASE_REFAITE_USAGE"):
+            return False
+        bb = next((b for b in self.cfg.blocks if any(it is q for it in b.items)), None)
+        pos = self._pos_of_item.get(id(q))
+        lect = [it for it, _o in self._lecteurs_temps().get(raw, ())]
+        defs = [it for b in self.cfg.blocks for it in b.items
+                if isinstance(it, Quad) and any(d.raw == raw for d in self._definis_par(it))]
+        if bb is None or pos is None or len(defs) != 1 or not lect:
+            return False
+        d = defs[0]
+        if d.op != "+" or d.a1 is None or d.a1.kind != OperandKind.LOCAL or d.a2 is None \
+                or d.a2.kind not in (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW) \
+                or d.a1.raw not in self._spill_off:
+            return False
+        rang = {b.bid: k for k, b in enumerate(self.cfg.blocks)}
+        for b in self.cfg.blocks[rang[bb.bid]:]:
+            for s in b.succ:
+                if rang.get(s, 1 << 30) <= rang[bb.bid] and raw in self.fl.live_in.get(s, ()):
+                    return False
+        lect = [it for it in lect if self._pos_of_item.get(id(it), -1) > pos]
+        if not lect or not all(isinstance(it, Quad) for it in lect):
+            return False
+        fin = max([self._pos_of_item[id(it)] for it in lect] + [self.fl.intervals[raw].end])
+        deb = self._pos_of_item.get(id(d), -1)
+        for b in self.cfg.blocks:
+            for it in b.items:
+                p = self._pos_of_item.get(id(it))
+                if isinstance(it, Quad) and p is not None and deb < p < fin \
+                        and any(x.raw == d.a1.raw for x in self._definis_par(it)):
+                    return False
+        self.__dict__.setdefault("_a_refaire", {})[raw] = (d.a1, d.a2.index & 0xFFFFFFFF)
+        return True
+
+    def _base_refaite(self, q) -> None:
+        for o in (q.a1, q.a2, q.re):
+            while o is not None:
+                if o.raw in self._a_refaire:
+                    loc, dec = self._a_refaire[o.raw]
+                    pris = set(self._bancs_params_hoistes()) | set(self._bancs_detournes(q, self._pos_of_item[id(q)]))
+                    libres = [x for x in ("XBC", "XDE", "XHL", "XWA")
+                              if self._XLOW16[x] not in pris and not any(v != o.raw and r is not None
+                                         and self._banque_r16(self._XLOWS.get(r, r)) == self._XLOW16[x]
+                                         and (iv := self.fl.intervals.get(v)) is not None
+                                         and iv.start <= self._pos_of_item[id(q)] <= iv.end
+                                         for tb in (self.alloc.mapping, self._ptr_reg) for v, r in tb.items())]
+                    x = next(iter(libres), None)
+                    if x is None:
+                        raise SelectError(f"base {o.raw} à refaire : aucun X-reg libre")
+                    self._load_u32_into(x, loc)
+                    self._ptr_reg[o.raw] = x
+                    self._ptr_offset[o.raw] = dec
+                    self._loaded_base[x] = loc.raw
+                    self._noter_tenu(x, o.raw)
+                    return
+                o = getattr(o, "base", None)
 
     def _base_chargee_morte(self, x: str, pos: int) -> bool:
         if self._coupe("V2_NO_ABRI_BASE_PERIMEE"):
@@ -21897,14 +24632,50 @@ class InstrSelector:
         iv = self.fl.intervals.get(v)
         return iv is not None and iv.end < pos
 
-    def _fin_occupation_x(self, xr: str, v0: str, pos: int, fin_v0: int):
+    def _chaine_bloc_anterieur(self, xreg: str, q):
+        pos = self._pos_of_item.get(id(q))
+        if pos is None or self._coupe("V2_NO_ABRI_CHAINE_BLOC_ANTERIEUR"):
+            return None
+        mien = q.re.raw if getattr(q, "re", None) is not None else None
+        cand = [v for v, x in self._ptr_reg.items()
+                if x == xreg and v != mien and v not in self._frame_addr and v not in self._spill_off
+                and (iv := self.fl.intervals.get(v)) is not None and iv.start < pos < iv.end]
+        if not cand:
+            return None
+        bloc = next((bb for bb in self.cfg.blocks if any(it is q for it in bb.items)), None)
+        deb = min((self._pos_of_item[id(it)] for it in bloc.items if id(it) in self._pos_of_item), default=None) \
+            if bloc is not None else None
+        if deb is None:
+            return None
+        sorties = self.fl.live_out.get(bloc.bid, ())
+        meme_bloc = not self._coupe("V2_NO_ABRI_ANTERIEUR_MEME_BLOC")
+
+        def lue_apres(v):
+            for it in bloc.items:
+                if isinstance(it, Quad) and self._pos_of_item.get(id(it), -1) > pos:
+                    for o in (it.a1, it.a2, it.re):
+                        while o is not None:
+                            if o.raw == v:
+                                return True
+                            o = getattr(o, "base", None)
+            return False
+        for v in cand:
+            if self.fl.intervals[v].start >= deb or not (v in sorties or (meme_bloc and lue_apres(v))) \
+                    or any(d.raw == v for it in bloc.items if isinstance(it, Quad) for d in self._definis_par(it)):
+                continue
+            if mien is None or self._racine_ptr(v) != self._racine_ptr(mien):
+                return v
+        return None
+
+    def _fin_occupation_x(self, xr: str, v0: str, pos: int, fin_v0: int, fin_bloc=None):
         banc = self._banque_r16(self._XLOWS.get(xr, xr))
         fin = pos
         for v, r in list(self.alloc.mapping.items()) + list(self._ptr_reg.items()):
             if v == v0 or r is None or self._banque_r16(self._XLOWS.get(r, r)) != banc:
                 continue
             jv = self.fl.intervals.get(v)
-            if jv is None or jv.end <= pos or jv.start >= fin_v0:
+            if jv is None or jv.end <= pos or jv.start >= fin_v0 \
+                    or (fin_bloc is not None and jv.start > fin_bloc):
                 continue
             fin = max(fin, jv.end)
         return fin if fin < fin_v0 else None
@@ -22162,12 +24933,15 @@ class InstrSelector:
                     if _xa2 and _xa2 != a2s and _xa2 != "XWA":
                         a2s = _xa2
                 if a2s in ("WA", "BC", "DE", "HL", "IX", "IY", "IZ"):
+                    def _survit(x):
+                        return not self._coupe("V2_NO_CP32_OPERANDE_SURVIT") and self._operande_survit(self._XLOWS[x], cmp_q)
                     _xs, _abri = "XBC", None
                     if not self._coupe("V2_NO_CP32_ELARGI_LIBRE") \
-                            and self._r16_habite("BC", cmp_q):
+                            and (self._r16_habite("BC", cmp_q) or _survit("XBC") and a2s != "BC"):
                         _xs = next((x for x in ("XDE", "XHL", "XIX", "XIY", "XIZ")
                                     if self._XLOWS[x] != a2s
                                     and not self._r16_habite(self._XLOWS[x], cmp_q)
+                                    and not _survit(x)
                                     and (x not in ("XIX", "XIY", "XIZ")
                                          or self._ixyz_libre(self._XLOWS[x]))),
                                    None)
@@ -22276,11 +25050,17 @@ class InstrSelector:
                 raise SelectError(f"compare a1 non géré: {a1.raw}")
             byte_a1 = self._is_byte(a1) and r in self._BYTE_REG
             _r16_br = r
+            if not byte_a1 and self._is_byte(a1) and a1_mem_form is None \
+                    and r in ("A", "C", "E", "L") \
+                    and not self._coupe("V2_NO_CMP_BRANCHE_OCTET_CASE"):
+                _r16_br = {"A": "WA", "C": "BC", "E": "DE", "L": "HL"}[r]
+                byte_a1 = True
             _hp_br = None
             if byte_a1 and a1_mem_form is None \
                     and a2.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW,
                                     OperandKind.IMM_L, OperandKind.IMM_LU) \
-                    and r in ("WA", "BC", "DE", "HL") \
+                    and (_r16_br in ("WA", "BC", "DE", "HL")
+                         or not self._coupe("V2_NO_CMP_BRANCHE_OCTET_CASE")) \
                     and not self._coupe("V2_NO_CMP_BRANCHE_OCTET_HORS_PLAGE"):
                 _vf = a2.index & 0xFFFFFFFF
                 _wide = a2.kind in (OperandKind.IMM_L, OperandKind.IMM_LU)
@@ -22303,7 +25083,7 @@ class InstrSelector:
                     _hp_br = (_s1, _sv, True)
                     _hp16 = True
             if byte_a1 and _hp_br is None:
-                r = self._BYTE_REG[r]
+                r = self._BYTE_REG[_r16_br]
             if r == "QIZH" and a2.kind not in (OperandKind.IMM_U,
                                                OperandKind.IMM_RAW):
                 self._emit("ld\tA,QIZH")
@@ -22315,6 +25095,11 @@ class InstrSelector:
                 self._emit(f"cp{TAB}{a1_mem_form},{_r2m}")
             elif _hp_br is not None:
                 _e = "exts" if _hp_br[0] else "extz"
+                _abri = not _hp16 and _r16_br not in ("WA", "BC", "DE", "HL")
+                if _abri:
+                    self._emit(f"push{TAB}XWA")
+                    self._emit(f"ld{TAB}A,{self._BYTE_REG[_r16_br]}")
+                    _r16_br = "WA"
                 if not _hp16:
                     self._emit(f"{_e}{TAB}{_r16_br}")
                 if _hp_br[2]:
@@ -22322,10 +25107,12 @@ class InstrSelector:
                     self._emit(f"cp{TAB}{self._X_OF[_r16_br]},0x{_hp_br[1] & 0xFFFFFFFF:x}")
                 else:
                     self._emit(f"cp{TAB}{_r16_br},0x{_hp_br[1] & 0xFFFF:x}")
+                if _abri:
+                    self._emit(f"pop{TAB}XWA")
             elif a2.kind in (OperandKind.IMM_U, OperandKind.IMM_RAW):
                 mask = 0xFF if byte_a1 else 0xFFFF
                 self._emit(f"cp{TAB}{r},0x{a2.index & mask:x}")
-            elif a2.kind == OperandKind.PARAM:
+            elif a2.kind == OperandKind.PARAM and not self._param_promu_modifie(a2):
                 off = self.param_off.get(a2.index, 4) + self._arg_depth
                 self._emit(f"cp{TAB}{r},(XSP+0x{off:x})")
             elif a2.kind == OperandKind.SYMBOL and a2.name:
@@ -22419,6 +25206,17 @@ class InstrSelector:
             self.out.append(f"L{l_skip}:  ;1 ")
             self._used_labels.add(l_skip)
             return True
+        return False
+
+    def _param_promu_modifie(self, op: Operand) -> bool:
+        if self.reg(op) is None or self._coupe("V2_NO_CP_PARAM_PROMU_MODIFIE"):
+            return False
+        for _bb in self.cfg.blocks:
+            for _it in _bb.items:
+                if isinstance(_it, Quad) and _it.op.endswith(("=", "++", "--")) \
+                        and _it.op not in ("==", "!=", "<=", ">=") \
+                        and _it.a1 is not None and _it.a1.raw == op.raw:
+                    return True
         return False
 
     def _emit_branch_tail(self, jc, target, cmp_q, br, true_map, false_map):
@@ -22518,10 +25316,45 @@ class InstrSelector:
             if (len(content) == 1 and not branches
                     and isinstance(content[0], Quad)
                     and content[0].op == "="
-                    and content[0].a1.kind == OperandKind.RETREG):
+                    and content[0].a1.kind == OperandKind.RETREG
+                    and not self._rendu_plus_large(content[0])):
                 return content[0].a2
             return None
+
+    def _rendu_plus_large(self, q: Quad) -> bool:
+        if self._coupe("V2_NO_RETOUR_LARGEUR") or q.re is None or q.re.kind != OperandKind.TEMP:
+            return False
+        a, b = self._type_size(self._op_type(q.a2)), self._type_size(self._op_type(q.re))
+        return bool(a and b and a < b)
         return None
+
+    def _pousser_tronque(self, it, xreg: str, off: int) -> bool:
+        a = it.arg
+        w = self._type_size(self._op_type(a))
+        r16 = self._XLOWS.get(xreg)
+        if self._coupe("V2_NO_CARG_TRONQUE") or w not in (1, 2) or off or r16 is None \
+                or a.raw in getattr(self, "_indexed_addr", {}):
+            return False
+        if w == 1:
+            ext = "exts" if self._signed_op(a) else "extz"
+            pos = self._pos_of_item.get(id(it))
+            banc = self._banque_r16(xreg) or r16
+            relu = pos is None or any(
+                (iv := self.fl.intervals.get(v)) is None or iv.start <= pos < iv.end
+                for v, x in list(self._ptr_reg.items()) + list(self.alloc.mapping.items())
+                if x and (self._banque_r16(x) or x) in (banc, r16, xreg))
+            if relu:
+                self._emit(f"push{TAB}{r16}")
+                self._emit(f"{ext}{TAB}{r16}")
+                self._emit(f"ex{TAB}(XSP),{r16}")
+            else:
+                self._emit(f"{ext}{TAB}{r16}")
+                self._emit(f"push{TAB}{r16}")
+        else:
+            self._emit(f"push{TAB}{r16}")
+        self._flags_reg = None
+        self._arg_depth += 2
+        return True
 
     def _taille_param_carg(self, it) -> "int | None":
         c = getattr(self, "_cache_param_carg", None)
@@ -22676,7 +25509,13 @@ class InstrSelector:
                 addr = self._deref_addr(a.base)
                 dw = self._deref_value_size(a) or w
                 _val, _val_x = "WA", "XWA"
-                if "XWA" in addr and not self._coupe("V2_NO_ARG_DEREF_HORS_BASE"):
+                _pa = self._pos_of_item.get(id(it))
+                _wa_pris = _pa is not None and not self._coupe("V2_NO_ARG_DEREF_WA_HABITE") and any(
+                    r is not None and self._banque_r16(r) == "WA" and v != a.base.raw
+                    and self._ptr_reg.get(v) is None and v not in self._spill_off
+                    and (iv := self.fl.intervals.get(v)) is not None and iv.start < _pa < iv.end
+                    for v, r in self.alloc.mapping.items())
+                if ("XWA" in addr or _wa_pris) and not self._coupe("V2_NO_ARG_DEREF_HORS_BASE"):
                     _sc = self._safe_scratch(evite=("WA", "XWA"))
                     if not self._coupe("V2_NO_ARG_SCRATCH_POSITION"):
                         _sc = self._scratch_libre_a(it, ("WA", "XWA"))
@@ -22715,6 +25554,8 @@ class InstrSelector:
             elif a.kind == OperandKind.TEMP and a.raw in self._ptr_reg:
                 xreg = self._ptr_reg[a.raw]
                 off = self._ptr_offset.get(a.raw, 0)
+                if self._pousser_tronque(it, xreg, off):
+                    return
                 _ixa = getattr(self, "_indexed_addr", {}).get(a.raw)
                 if _ixa is None:
                     _src = a.raw
@@ -22868,7 +25709,15 @@ class InstrSelector:
                     else:
                         self._emit(f"lda{TAB}XSP,XSP+0x{n:x}")
                 _cal_tc = getattr(it, "callee", None)
-                if _cal_tc is not None:
+                if _cal_tc is not None and _cal_tc.kind == OperandKind.TEMP and self._sym_addr.get(_cal_tc.raw, (0, 1))[1] == 0 \
+                        and not self._coupe("V2_NO_APPEL_CIBLE_CONNUE"):
+                    self._emit(f"j{TAB}{self._sym_addr[_cal_tc.raw][0]}")
+                elif _cal_tc is not None and _cal_tc.kind == OperandKind.TEMP and _cal_tc.raw in self._sym_addr \
+                        and not self._coupe("V2_NO_APPEL_CIBLE_CONNUE"):
+                    self._emit(f"lda{TAB}XWA,{self._operande_sym(_cal_tc.raw)[1:-1]}")
+                    self._emit(f"j{TAB}XWA")
+                    self._loaded_base.pop("XWA", None)
+                elif _cal_tc is not None:
                     self._load_u32_into("XWA", _cal_tc)
                     self._emit(f"j{TAB}XWA")
                     self._loaded_base.pop("XWA", None)
@@ -22879,7 +25728,13 @@ class InstrSelector:
                 return
             _cal_op = getattr(it, "callee", None)
             if _cal_op is not None:
-                self._load_u32_into("XWA", _cal_op)
+                _dir = None if self._coupe("V2_NO_APPEL_CIBLE_CONNUE") or _cal_op.kind != OperandKind.TEMP \
+                    else self._sym_addr.get(_cal_op.raw)
+                if _dir is None:
+                    self._load_u32_into("XWA", _cal_op)
+                elif _dir[1]:
+                    self._emit(f"lda{TAB}XWA,{self._operande_sym(_cal_op.raw)[1:-1]}")
+                    _dir = None
                 _k = self._numero_appel()
                 _asm_off = None
                 _fams = self._ixiy_familles(_k, "")
@@ -22888,11 +25743,13 @@ class InstrSelector:
                     for _j, _xf in enumerate(("XIX", "XIY")):
                         if _xf in _fams:
                             self._emit(f"ld{TAB}(XSP+0x{_asm_off + (4 * _j if self._zone_rangement == 8 else 0):x}),{_xf}")
-                self._emit(f"call{TAB}XWA", f"APPEL{_k}" if _abi_ixiy() else "")
+                self._emit(f"call{TAB}XWA" if _dir is None else f"cal{TAB}{_dir[0]}", f"APPEL{_k}" if _abi_ixiy() else "")
                 if _asm_off is not None:
                     for _j, _xf in enumerate(("XIX", "XIY")):
                         if _xf in _fams:
+                            _pv = self._preuve_rangee(_xf)
                             self._emit(f"ld{TAB}{_xf},(XSP+0x{_asm_off + (4 * _j if self._zone_rangement == 8 else 0):x})")
+                            self._rendre_preuve(_xf, _pv)
                 self._loaded_base.pop("XWA", None)
             else:
                 _sauves = []
@@ -22936,7 +25793,9 @@ class InstrSelector:
                 if _asm_off is not None:
                     for _j, _xf in enumerate(("XIX", "XIY")):
                         if _xf in _fams:
+                            _pv = self._preuve_rangee(_xf)
                             self._emit(f"ld{TAB}{_xf},(XSP+0x{_asm_off + (4 * _j if self._zone_rangement == 8 else 0):x})")
+                            self._rendre_preuve(_xf, _pv)
                 for _x in reversed(_sauves):
                     self._emit(f"pop{TAB}{_x}")
             self._flags_reg = None
@@ -23090,7 +25949,587 @@ def _div_puissance2(fn: Function) -> Function:
     f2.body = neuf
     return f2
 
+def _compose_largeurs(fn: Function, mod: Module) -> Function:
+    if _genv("V2_NO_COMPOSE_LARGEURS"):
+        return fn
+    from tac_parser import parse_operand
+
+    def _res(t):
+        vus = set()
+        while t is not None and t not in vus and (t in mod.typedefs or t in mod.qualified_types):
+            vus.add(t)
+            t = mod.typedefs.get(t) or mod.qualified_types.get(t)
+        return t
+    globaux = {"@" + g.name.lstrip("@"): g.type_ for g in getattr(mod, "globals", ()) or ()}
+
+    def _type(o):
+        if o is None:
+            return None
+        if o.kind == OperandKind.DEREF and o.base is not None:
+            t = _res(_type(o.base))
+            t = None if t is None else _res(mod.ptr_types.get(t, t - 16 if 17 <= t <= 25 else None))
+        elif o.kind == OperandKind.TEMP:
+            t = fn.temps.get(o.index)
+        elif o.kind == OperandKind.PARAM and 0 < (o.index or 0) <= len(fn.params):
+            t = fn.params[o.index - 1].type_
+        elif o.kind == OperandKind.LOCAL:
+            t = next((l.type_ for l in fn.locals if l.index == o.index), None)
+        elif o.kind == OperandKind.SYMBOL:
+            t = globaux.get(o.raw)
+        else:
+            t = None
+        return _res(t)
+
+    def _entier(o):
+        t = _type(o)
+        t = 6 if t == 16 else t
+        return t if t is not None and 1 <= t <= 9 and t not in mod.ptr_types and type_size(t) in (1, 2, 4) else None
+
+    neuf, temps, n = [], None, max(fn.temps, default=0)
+    for it in fn.body:
+        if isinstance(it, Quad) and it.op in ("<<=", ">>=") and it.a1 is not None and it.a1.kind == OperandKind.DEREF \
+                and it.a2 is not None and it.a2.kind == OperandKind.TEMP and it.re is not None \
+                and it.re.raw == it.a2.raw and _entier(it.a1) is not None and not _genv("V2_NO_COMPTE_DISTINCT"):
+            temps = dict(fn.temps) if temps is None else temps
+            n += 1
+            temps[n] = _entier(it.a1)
+            it = Quad(it.op, it.a1, it.a2, parse_operand(f"T{n}"), it.line)
+        if isinstance(it, Quad) and it.op in ("+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", "/=", "%=") \
+                and it.a1 is not None and (it.a1.kind == OperandKind.DEREF or not _genv("V2_NO_COMPOSE_VARIABLE")):
+            d, x = _entier(it.a1), _entier(it.a2)
+            if d is not None and x is not None and type_size(x) < type_size(d) and _genv("V2_NO_COMPOSE_SOURCE_ETROITE") \
+                    and (it.a2.kind in (OperandKind.LOCAL, OperandKind.PARAM, OperandKind.SYMBOL)
+                         or type_size(d) == 2 and x == 3 and it.op in ("+=", "-=")):
+                x = None
+            sgn = d is not None and x is not None and it.op in ("/=", "%=") and type_size(d) == type_size(x) >= 2 \
+                and d in _SIGNED_TYPES and x not in _SIGNED_TYPES and not _genv("V2_NO_DIVISE_COMPOSE_SIGNE")
+            if d is not None and x is not None and (type_size(d) != type_size(x) or sgn):
+                temps = dict(fn.temps) if temps is None else temps
+                if it.op in ("/=", "%=") and (type_size(x) > type_size(d) or sgn):
+                    n += 2
+                    temps[n - 1] = temps[n] = x
+                    v, r = parse_operand(f"T{n - 1}"), parse_operand(f"T{n}")
+                    neuf += [Quad("=", v, it.a1, v, it.line), Quad(it.op[0], v, it.a2, r, it.line)]
+                    it = Quad("=", it.a1, r, it.re, it.line)
+                elif it.op not in ("<<=", ">>=") or type_size(x) == 4:
+                    n += 1
+                    temps[n] = 2 if it.op in ("<<=", ">>=") else d
+                    v = parse_operand(f"T{n}")
+                    neuf.append(Quad("=", v, it.a2, v, it.line))
+                    r = it.re
+                    if it.a1.kind != OperandKind.DEREF:
+                        n += 1
+                        temps[n] = d
+                        r = parse_operand(f"T{n}")
+                    it = Quad(it.op, it.a1, v, r, it.line)
+        elif isinstance(it, Quad) and it.op in ("<", "<=", ">", ">=", "==", "!=") and it.a1 is not None \
+                and it.a2 is not None and not _genv("V2_NO_COMPARE_LARGEURS"):
+            x, y = _entier(it.a1), _entier(it.a2)
+            if x is not None and y is not None and x != y:
+                tx, ty = type_size(x), type_size(y)
+                if tx == ty == 1:
+                    com = 6
+                elif tx == ty:
+                    com = None if it.op in ("==", "!=") else {2: 7, 4: 9}[tx] if (x in _SIGNED_TYPES) != (y in _SIGNED_TYPES) else None
+                else:
+                    com = x if tx > ty else y
+                ops = [it.a1, it.a2]
+                for k, (o, t) in enumerate(((it.a1, x), (it.a2, y))):
+                    if com is not None and (type_size(t) < type_size(com) or (t in _SIGNED_TYPES) != (com in _SIGNED_TYPES)):
+                        temps = dict(fn.temps) if temps is None else temps
+                        n += 1
+                        temps[n] = com
+                        v = parse_operand(f"T{n}")
+                        neuf.append(Quad("=", v, o, v, it.line))
+                        ops[k] = v
+                if ops[0] is not it.a1 or ops[1] is not it.a2:
+                    it = Quad(it.op, ops[0], ops[1], it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("|", "&") and it.a1 is not None and it.re.kind == OperandKind.TEMP \
+                and it.a1.raw == it.a2.raw and it.a1.kind in (OperandKind.PARAM, OperandKind.LOCAL, OperandKind.TEMP) \
+                and not _genv("V2_NO_OPERANDES_LARGEURS") \
+                and type_size(_entier(it.re) or 0) == type_size(_entier(it.a1) or 0) == 4:
+            temps = dict(fn.temps) if temps is None else temps
+            it = Quad("=", it.re, it.a1, it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("+", "-", "*", "&", "|", "^") and it.a1 is not None and it.re is not None \
+                and type_size(_entier(it.re) or 0) == 2 and it.a1.kind == OperandKind.DEREF \
+                and type_size(_entier(it.a1) or 0) == 1 and it.a2 is not None \
+                and (not -128 <= (it.a2.index or 0) <= 255 if it.a2.kind in (
+                        OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_RAW, OperandKind.IMM_L)
+                     else type_size(_entier(it.a2) or 0) == 2 and (it.a2.kind == OperandKind.TEMP
+                                                                   or not _genv("V2_NO_OPERANDES_SIMPLES"))) \
+                and not _genv("V2_NO_OCTET_CONSTANTE_LARGE"):
+            temps = dict(fn.temps) if temps is None else temps
+            n += 1
+            temps[n] = _entier(it.re)
+            v = parse_operand(f"T{n}")
+            neuf.append(Quad("=", v, it.a1, v, it.line))
+            it = Quad(it.op, v, it.a2, it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("+", "-", "*", "&", "|", "^") and it.a1 is not None and it.re is not None \
+                and type_size(_entier(it.re) or 0) == 2 and it.a2 is not None and it.a2.kind == OperandKind.DEREF \
+                and type_size(_entier(it.a2) or 0) == 1 and it.a1.kind == OperandKind.DEREF \
+                and type_size(_entier(it.a1) or 0) == 2 and not _genv("V2_NO_OPERANDES_SIMPLES"):
+            temps = dict(fn.temps) if temps is None else temps
+            n += 1
+            temps[n] = _entier(it.re)
+            v = parse_operand(f"T{n}")
+            neuf.append(Quad("=", v, it.a2, v, it.line))
+            it = Quad(it.op, it.a1, v, it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("+", "-", "&", "|", "^") and it.a1 is not None and it.re is not None \
+                and type_size(_entier(it.re) or 0) == 2 and it.a2 is not None and it.a1.kind == OperandKind.TEMP \
+                and it.a2.kind in (OperandKind.SYMBOL, OperandKind.DEREF) and _entier(it.a1) in (2, 3) \
+                and _entier(it.a2) in (2, 3) and not _genv("V2_NO_OPERANDES_SIMPLES"):
+            temps = dict(fn.temps) if temps is None else temps
+            ops = []
+            for o in (it.a1, it.a2):
+                n += 1
+                temps[n] = _entier(it.re)
+                ops.append(parse_operand(f"T{n}"))
+                neuf.append(Quad("=", ops[-1], o, ops[-1], it.line))
+            it = Quad(it.op, ops[0], ops[1], it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("<<", ">>") and it.a1 is not None and it.a1.kind == OperandKind.TEMP \
+                and it.re is not None and type_size(_entier(it.a1) or 0) == 1 and type_size(_entier(it.re) or 0) > 1 \
+                and not _genv("V2_NO_DECALAGE_OCTET_ETENDU"):
+            temps = dict(fn.temps) if temps is None else temps
+            n += 1
+            temps[n] = _entier(it.re)
+            v = parse_operand(f"T{n}")
+            neuf.append(Quad("=", v, it.a1, v, it.line))
+            it = Quad(it.op, v, it.a2, it.re, it.line)
+        elif isinstance(it, Quad) and it.op in ("+", "-", "*", "&", "|", "^") and it.a1 is not None \
+                and not _genv("V2_NO_OPERANDES_LARGEURS") and type_size(_entier(it.re) or 0) == 4:
+            ops = [it.a1, it.a2]
+            for k, o in enumerate(ops):
+                x = _entier(o)
+                au = ops[1 - k] if k == 0 else it.a1
+                if x is not None and type_size(x) < 4 and (o.kind == OperandKind.DEREF or o.kind in (
+                        OperandKind.SYMBOL, OperandKind.PARAM, OperandKind.LOCAL) and (it.op in ("&", "|", "^") or (
+                            au is not None and au.kind == OperandKind.DEREF)) and not _genv("V2_NO_OPERANDES_SIMPLES")):
+                    temps = dict(fn.temps) if temps is None else temps
+                    n += 1
+                    temps[n] = _entier(it.re)
+                    v = parse_operand(f"T{n}")
+                    neuf.append(Quad("=", v, o, v, it.line))
+                    ops[k] = v
+            if ops[0] is not it.a1 or ops[1] is not it.a2:
+                it = Quad(it.op, ops[0], ops[1], it.re, it.line)
+        neuf.append(it)
+    if temps is None:
+        return fn
+    import copy as _copy
+    f2 = _copy.copy(fn)
+    f2.body, f2.temps = neuf, temps
+    return f2
+
+def _descendre_adresses(fn: Function, valeurs) -> Function:
+    corps = list(fn.body)
+
+    def _temps(o):
+        while o is not None:
+            if o.kind == OperandKind.TEMP:
+                yield o.raw
+            o = o.base
+
+    def _ecrit(q):
+        d = q.a1 if q.op == "=" else q.re
+        return d.raw if d is not None and d.kind == OperandKind.TEMP and (q.op in ("ADDR", "=", "+", "*", "<<", "-")) else None
+
+    def _lit(it):
+        if not isinstance(it, Quad):
+            return {t for x in vars(it).values() if hasattr(x, "raw") for t in _temps(x)}
+        r = set(_temps(it.a2)) | (set() if it.op == "=" and it.a1.kind == OperandKind.TEMP else set(_temps(it.a1)))
+        return r | (set(_temps(it.re)) if it.re is not None and it.re.kind == OperandKind.DEREF else set())
+    change = False
+    for v in valeurs:
+        ch, file = set(), [v]
+        lecteur = None
+        ok = True
+        while file and ok:
+            t = file.pop()
+            defs = [i for i, it in enumerate(corps) if isinstance(it, Quad) and _ecrit(it) == t]
+            lus = [i for i, it in enumerate(corps) if t in _lit(it) and i not in defs]
+            if len(defs) != 1 or not lus or (t == v and len(lus) != 1) or (t != v and not set(lus) <= ch):
+                if t == v:
+                    ok = False
+                continue
+            if t == v:
+                lecteur = lus[0]
+            ch.add(defs[0])
+            file += [x for x in _lit(corps[defs[0]]) if x != t]
+        if not ok or lecteur is None or min(ch) > lecteur:
+            continue
+        pur = True
+        for i in range(min(ch), lecteur):
+            it = corps[i]
+            if i in ch:
+                pur &= not any(o is not None and o.kind == OperandKind.DEREF for o in (it.a1, it.a2) if it.op != "=" or o is not it.a1)
+            elif not isinstance(it, Quad) or _ecrit(it) is None and (it.re is None or it.op.endswith("=") and it.op not in ("==", "!=", "<=", ">=")):
+                pur = False
+        if not pur:
+            continue
+        neuf = [it for i, it in enumerate(corps[:lecteur]) if i not in ch] + [corps[i] for i in sorted(ch)] + corps[lecteur:]
+        if any(x is not y for x, y in zip(neuf, corps)):
+            corps, change = neuf, True
+    if not change:
+        return fn
+    import copy as _copy
+    f2 = _copy.copy(fn)
+    f2.body = corps
+    return f2
+
+def _derefs_en_temps(fn: Function, mod: Module, tout: bool = False) -> Function:
+    from tac_parser import parse_operand
+
+    def _res(t):
+        vus = set()
+        while t is not None and t not in vus and (t in mod.typedefs or t in mod.qualified_types):
+            vus.add(t)
+            t = mod.typedefs.get(t) or mod.qualified_types.get(t)
+        return t
+    globaux = {"@" + g.name.lstrip("@"): g.type_ for g in getattr(mod, "globals", ()) or ()}
+
+    def _type(o):
+        if o.kind == OperandKind.TEMP:
+            return fn.temps.get(o.index)
+        if o.kind == OperandKind.PARAM and 0 < (o.index or 0) <= len(fn.params):
+            return fn.params[o.index - 1].type_
+        if o.kind == OperandKind.LOCAL:
+            return next((l.type_ for l in fn.locals if l.index == o.index), None)
+        if o.kind == OperandKind.SYMBOL:
+            return globaux.get(o.raw)
+        return None
+
+    def _pointe(o):
+        if o is None or o.kind != OperandKind.DEREF or o.base is None:
+            return None
+        t = _res(_type(o.base))
+        if t is None:
+            return None
+        t = _res(mod.ptr_types.get(t, t - 16 if 17 <= t <= 25 else None))
+        return t if t is not None and 1 <= t <= 9 and type_size(t) in (1, 2, 4) else None
+
+    temps, neuf, n = dict(fn.temps), [], max(fn.temps, default=0)
+
+    def _charge(o, ligne):
+        nonlocal n
+        t = _pointe(o)
+        if t is None:
+            return o
+        n += 1
+        temps[n] = t
+        v = parse_operand(f"T{n}")
+        neuf.append(Quad("=", v, o, v, ligne))
+        return v
+    for it in fn.body:
+        if isinstance(it, Quad) and it.a2 is not None:
+            comp = it.op.endswith("=") and it.op not in ("=", "==", "!=", "<=", ">=")
+            t = _pointe(it.a1) if comp else None
+            if t is not None:
+                v = _charge(it.a1, it.line)
+                d = _charge(it.a2, it.line)
+                n += 1
+                temps[n] = t
+                r = parse_operand(f"T{n}")
+                neuf.append(Quad(it.op[:-1], v, d, r, it.line))
+                it = Quad("=", it.a1, r, it.re, it.line)
+            elif tout and comp and it.a1.kind in (OperandKind.SYMBOL, OperandKind.LOCAL, OperandKind.PARAM) \
+                    and it.a2.kind == OperandKind.TEMP and _res(_type(it.a1)) in (8, 9):
+                n += 2
+                temps[n - 1] = temps[n] = _res(_type(it.a1))
+                v, r = parse_operand(f"T{n - 1}"), parse_operand(f"T{n}")
+                neuf += [Quad("=", v, it.a1, v, it.line), Quad(it.op[:-1], v, it.a2, r, it.line)]
+                it = Quad("=", it.a1, r, r, it.line)
+            elif not comp and it.op in (("*", "/", "%", "+", "-", "&", "|", "^", "<<", ">>") if tout else ("*", "/", "%")):
+                it = Quad(it.op, _charge(it.a1, it.line), _charge(it.a2, it.line), it.re, it.line)
+            elif comp and _pointe(it.a2) is not None and (tout or it.op in ("*=", "/=", "%=")):
+                it = Quad(it.op, it.a1, _charge(it.a2, it.line), it.re, it.line)
+        neuf.append(it)
+    if len(neuf) == len(fn.body):
+        return fn
+    import copy as _copy
+    f2 = _copy.copy(fn)
+    f2.body, f2.temps = neuf, temps
+    return f2
+
+def _produit32_deref(fn: Function, mod: Module) -> Function:
+    if _genv("V2_NO_PRODUIT32_DEREF"):
+        return fn
+    from tac_parser import parse_operand
+
+    def _res(t):
+        vus = set()
+        while t is not None and t not in vus and (t in mod.typedefs or t in mod.qualified_types):
+            vus.add(t)
+            t = mod.typedefs.get(t) or mod.qualified_types.get(t)
+        return t
+    globaux = {"@" + g.name.lstrip("@"): g.type_ for g in getattr(mod, "globals", ()) or ()}
+
+    def _type(o):
+        if o.kind == OperandKind.TEMP:
+            return fn.temps.get(o.index)
+        if o.kind == OperandKind.PARAM and 0 < (o.index or 0) <= len(fn.params):
+            return fn.params[o.index - 1].type_
+        if o.kind == OperandKind.LOCAL:
+            return next((l.type_ for l in fn.locals if l.index == o.index), None)
+        if o.kind == OperandKind.SYMBOL:
+            return globaux.get(o.raw)
+        return None
+
+    def _elem32(o):
+        if o is None or o.kind != OperandKind.DEREF or o.base is None:
+            return None
+        t = _res(_type(o.base))
+        if t is None:
+            return None
+        t = _res(mod.ptr_types.get(t, t - 16 if 17 <= t <= 25 else None))
+        return t if t in (8, 9) else None
+
+    neuf, temps, n = [], None, max(fn.temps, default=0)
+    for it in fn.body:
+        if isinstance(it, Quad) and it.op == "*" and it.re is not None and it.re.kind == OperandKind.TEMP \
+                and _res(fn.temps.get(it.re.index)) in (8, 9):
+            g, d = _elem32(it.a1), _elem32(it.a2)
+            if (g is None) != (d is None):
+                temps = dict(fn.temps) if temps is None else temps
+                n += 1
+                temps[n] = g or d
+                t = parse_operand(f"T{n}")
+                neuf.append(Quad("=", t, it.a1 if g else it.a2, t, it.line))
+                it = Quad("*", t if g else it.a1, it.a2 if g else t, it.re, it.line)
+            elif g is not None and not _genv("V2_NO_PRODUIT32_DEUX_DEREF"):
+                temps = dict(fn.temps) if temps is None else temps
+                n += 2
+                temps[n - 1], temps[n] = g, d
+                t, t2 = parse_operand(f"T{n - 1}"), parse_operand(f"T{n}")
+                neuf += [Quad("=", t, it.a1, t, it.line), Quad("=", t2, it.a2, t2, it.line)]
+                it = Quad("*", t, t2, it.re, it.line)
+        elif isinstance(it, Quad) and it.op == "*=" and _elem32(it.a1) is not None:
+            temps = dict(fn.temps) if temps is None else temps
+            n += 2
+            temps[n - 1] = temps[n] = _elem32(it.a1)
+            t, t2 = parse_operand(f"T{n - 1}"), parse_operand(f"T{n}")
+            neuf.append(Quad("=", t, it.a1, t, it.line))
+            _d = it.a2
+            if _elem32(_d) is not None and not _genv("V2_NO_PRODUIT32_DEUX_DEREF"):
+                n += 1
+                temps[n] = _elem32(_d)
+                _d = parse_operand(f"T{n}")
+                neuf.append(Quad("=", _d, it.a2, _d, it.line))
+            neuf.append(Quad("*", t, _d, t2, it.line))
+            it = Quad("=", it.a1, t2, it.re, it.line)
+        neuf.append(it)
+    if temps is None:
+        return fn
+    import copy as _copy
+    f2 = _copy.copy(fn)
+    f2.body, f2.temps = neuf, temps
+    return f2
+
 _CMP_MIROIR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
+
+def _bits_bas_16(fn: Function, mod: Module = None) -> Function:
+    if not _genv("V2_BITS_BAS_16") or mod is None or any(isinstance(it, InlineAsm) for it in fn.body):
+        return fn
+    import copy as _copy
+    T, L = OperandKind.TEMP, OperandKind.LOCAL
+    IMMS = (OperandKind.IMM_U, OperandKind.IMM_LU, OperandKind.IMM_L, OperandKind.IMM_RAW)
+
+    def _res(t):
+        vus = set()
+        while t is not None and t not in vus and (t in mod.typedefs or t in mod.qualified_types):
+            vus.add(t)
+            t = mod.typedefs.get(t) or mod.qualified_types.get(t)
+        return t
+    locs = {l.index: l for l in fn.locals}
+
+    def _type(o):
+        if not isinstance(o, Operand):
+            return None
+        if o.kind == OperandKind.DEREF and o.base is not None:
+            t = _res(_type(o.base))
+            return None if t is None else _res(mod.ptr_types.get(t, t - 16 if 17 <= t <= 25 else None))
+        if o.kind == T:
+            return _res(fn.temps.get(o.index))
+        if o.kind == L:
+            return _res(locs[o.index].type_) if o.index in locs else None
+        if o.kind == OperandKind.PARAM and 0 < (o.index or 0) <= len(fn.params):
+            return _res(fn.params[o.index - 1].type_)
+        return None
+
+    def _int(o):
+        t = _type(o)
+        return t if isinstance(t, int) and 2 <= t <= 9 and t not in mod.ptr_types else None
+
+    def cle(o):
+        return (o.kind, o.index) if isinstance(o, Operand) and o.kind in (T, L) else None
+
+    adresse = set()
+    for it in fn.body:
+        if isinstance(it, Quad) and it.op == "ADDR":
+            for nom in ("a1", "a2", "re"):
+                o = getattr(it, nom, None)
+                while isinstance(o, Operand):
+                    if o.kind == L:
+                        adresse.add(o.index)
+                    o = o.base
+    cand = set()
+    for i, t in fn.temps.items():
+        if _res(t) in (8, 9):
+            cand.add((T, i))
+    for i, l in locs.items():
+        if _res(l.type_) in (8, 9) and i not in adresse:
+            cand.add((L, i))
+    if not cand:
+        return fn
+    pere = {k: k for k in cand}
+
+    def trouve(k):
+        while pere[k] != k:
+            pere[k] = pere[pere[k]]
+            k = pere[k]
+        return k
+
+    def unit(a, b):
+        pere[trouve(a)] = trouve(b)
+    poison, dem, fixe = set(), [], {}
+
+    def exige(k, n):
+        if k in cand:
+            fixe[k] = max(fixe.get(k, 0), n)
+
+    def ops_de(it):
+        r = []
+        for nom in ("a1", "a2", "re", "cond", "arg", "result", "callee"):
+            o = getattr(it, nom, None)
+            while isinstance(o, Operand):
+                r.append((nom, o))
+                o = o.base
+        return r
+
+    def etroit(o):
+        if o.kind in IMMS:
+            return True
+        t = _int(o)
+        return t is not None and type_size(t) in (1, 2) and o.kind in (T, L, OperandKind.PARAM)
+    for it in fn.body:
+        if not isinstance(it, Quad):
+            for _, o in ops_de(it):
+                if cle(o) in cand:
+                    poison.add(cle(o))
+            continue
+        q = it
+        for nom, o in ops_de(q):
+            if o.kind == OperandKind.DEREF and cle(o.base) in cand:
+                poison.add(cle(o.base))
+        ka, kb, kr = cle(q.a1), cle(q.a2), cle(q.re)
+        if q.op == "=":
+            if ka is None:
+                for k in (kb, kr):
+                    if k in cand:
+                        poison.add(k)
+                continue
+            if kb in cand:
+                if ka in cand:
+                    unit(ka, kb)
+                    dem.append((kb, ka, 0))
+                elif _int(q.a1) is not None and type_size(_int(q.a1)) in (1, 2):
+                    exige(kb, 8 * type_size(_int(q.a1)))
+                else:
+                    poison.add(kb)
+            elif ka in cand and q.a2 is not None and not (etroit(q.a2) or (
+                    q.a2.kind == OperandKind.DEREF and _int(q.a2) is not None and type_size(_int(q.a2)) in (1, 2))):
+                poison.add(ka)
+            if kr is not None and kr != ka:
+                if kr in cand and ka in cand:
+                    unit(kr, ka)
+                    dem.append((ka, kr, 0))
+                elif kr in cand:
+                    poison.add(kr)
+            continue
+        if q.op in ("+", "-", "*", "&", "|", "^"):
+            if kr in cand:
+                for o in (q.a1, q.a2):
+                    k = cle(o)
+                    if k in cand:
+                        unit(k, kr)
+                        dem.append((k, kr, 0))
+                    elif o is None or not etroit(o):
+                        poison.add(kr)
+            else:
+                for k in (ka, kb):
+                    if k in cand:
+                        poison.add(k)
+            continue
+        if q.op in ("<<", ">>") and q.a2 is not None and q.a2.kind in IMMS and kr in cand and ka in cand \
+                and 0 <= (q.a2.index or 0) < 16:
+            unit(ka, kr)
+            dem.append((ka, kr, -(q.a2.index or 0) if q.op == "<<" else (q.a2.index or 0)))
+            continue
+        for k in (ka, kb, kr):
+            if k in cand:
+                poison.add(k)
+    w = dict(fixe)
+    change = True
+    while change:
+        change = False
+        for a, b, d in dem:
+            v = min(32, max(0, w.get(b, 0) + d))
+            if v > w.get(a, 0):
+                w[a] = v
+                change = True
+    classes = {}
+    for k in cand:
+        classes.setdefault(trouve(k), []).append(k)
+    etroits = set()
+    for membres in classes.values():
+        if any(k in poison or w.get(k, 0) > 16 for k in membres):
+            continue
+        if len({_type(Operand(k[0], index=k[1])) for k in membres}) != 1 or len(membres) < 2:
+            continue
+        etroits |= set(membres)
+    if not etroits:
+        return fn
+    neuf_t = {9: 5, 8: 4}
+    temps = dict(fn.temps)
+    for k in etroits:
+        if k[0] == T:
+            temps[k[1]] = neuf_t[_res(temps[k[1]])]
+    n = max(temps, default=0)
+    loc2 = []
+    for l in fn.locals:
+        if (L, l.index) in etroits:
+            l = _copy.copy(l)
+            l.type_, l.size = neuf_t[_res(l.type_)], 2
+        loc2.append(l)
+
+    def imm16(o):
+        v = (o.index or 0) & 0xFFFF
+        return Operand(OperandKind.IMM_U, index=v, raw=f"#U{v}")
+    corps = []
+    for it in fn.body:
+        if isinstance(it, Quad) and cle(it.re if it.op != "=" else it.a1) in etroits:
+            q = _copy.copy(it)
+            nt = temps[cle(q.re if q.op != "=" else q.a1)[1]] if (q.re if q.op != "=" else q.a1).kind == T else \
+                neuf_t[_res(locs[q.a1.index].type_)]
+            champs = ("a2",) if q.op in ("=", "<<", ">>") else ("a1", "a2")
+            for nom in champs:
+                o = getattr(q, nom)
+                if o is None or cle(o) in etroits or o.kind == OperandKind.DEREF:
+                    continue
+                if o.kind in IMMS:
+                    if q.op not in ("<<", ">>"):
+                        setattr(q, nom, imm16(o))
+                    continue
+                if _int(o) != nt:
+                    n += 1
+                    temps[n] = nt
+                    v = Operand(T, index=n, raw=f"T{n}")
+                    corps.append(Quad("=", v, o, v, it.line))
+                    setattr(q, nom, v)
+            it = q
+        corps.append(it)
+    f2 = _copy.copy(fn)
+    f2.temps, f2.locals, f2.body = temps, loc2, corps
+    return f2
 
 def _param32_locale(fn: Function, mod: Module = None) -> Function:
     _no = _genv("V2_NO_PARAM32_LOCALE", "")
@@ -23179,8 +26618,10 @@ def _locale_constante(fn: Function, mod: Module = None) -> Function:
            OperandKind.IMM_L)
     corps = list(fn.body)
 
+    _noms = ("a1", "a2", "re", "cond") + (() if _genv("V2_NO_LOCALE_CONSTANTE_ARG") else ("arg", "callee", "result"))
+
     def _ops(it):
-        for nom in ("a1", "a2", "re", "cond"):
+        for nom in _noms:
             o = getattr(it, nom, None)
             while isinstance(o, Operand):
                 yield nom, o
@@ -23347,6 +26788,23 @@ def _produit_octet_locale_p2(fn: Function, mod: Module = None) -> Function:
             v = _constante_en(it.a2.raw, k)
             if v is not None:
                 via[it.a1.raw] = v
+    _via_op = {}
+    if not _genv("V2_NO_PRODUIT_P2_VIA_OPERATION"):
+        import operator as _opm
+        _OPV = {"^": _opm.xor, "|": _opm.or_, "&": _opm.and_, "+": _opm.add, "-": _opm.sub}
+        for k, it in enumerate(corps):
+            if isinstance(it, Quad) and it.op in _OPV and it.re is not None and it.re.kind == OperandKind.TEMP \
+                    and defs.get(it.re.raw) == 1 and it.a1 is not None and it.a1.kind == OperandKind.LOCAL \
+                    and it.a2 is not None and it.a2.kind in imm and it.a2.index is not None:
+                v = _constante_en(it.a1.raw, k)
+                if v is not None:
+                    via[it.re.raw] = _OPV[it.op](v, it.a2.index)
+                    _via_op[it.re.raw] = k
+        for k, it in enumerate(corps):
+            if isinstance(it, Quad) and it.op == "=" and it.a1 is not None and it.a1.kind == OperandKind.TEMP \
+                    and it.a2 is not None and it.a2.kind == OperandKind.TEMP and it.a2.raw in _via_op \
+                    and defs.get(it.a1.raw) == 1:
+                via[it.a1.raw] = via[it.a2.raw]
 
     def _p2(o, k):
         if o is None or o.kind not in (OperandKind.TEMP, OperandKind.LOCAL):
@@ -23361,7 +26819,72 @@ def _produit_octet_locale_p2(fn: Function, mod: Module = None) -> Function:
         if t == 2 and v >= 0x80:
             return None
         return v if v in (2, 4, 8, 16, 32, 64, 128) else None
-    change = False
+    _prod_w = False
+    if not _genv("V2_NO_PRODUIT_CONSTANT_DECALE"):
+        _larg = {2: 0xFF, 3: 0xFF, 4: 0xFFFF, 5: 0xFFFF, 6: 0xFFFF, 7: 0xFFFF, 8: 0xFFFFFFFF, 9: 0xFFFFFFFF}
+        _signe = {2: 0x80, 4: 0x8000, 6: 0x8000, 8: 0x80000000}
+        _lect = {}
+        for it in corps:
+            for nom in ("a1", "a2", "re", "arg", "cond", "callee"):
+                o = getattr(it, nom, None)
+                if nom == "a1" and isinstance(it, Quad) and it.op == "=" and o is not None \
+                        and o.kind == OperandKind.TEMP:
+                    continue
+                if nom == "re" and o is not None and o.kind == OperandKind.TEMP:
+                    continue
+                while isinstance(o, Operand):
+                    _lect[o.raw] = _lect.get(o.raw, 0) + 1
+                    o = o.base
+        val, prod = {}, {}
+
+        def _vaut(o, k):
+            if o is None:
+                return None
+            if o.kind in imm:
+                return o.index
+            if o.kind == OperandKind.LOCAL:
+                if o.raw in init and o.raw not in adresse and len(ecrits[o.raw]) == 1 and init[o.raw][0] < k:
+                    return init[o.raw][1]
+                return _constante_en(o.raw, k)
+            return val.get(o.raw) if o.kind == OperandKind.TEMP else None
+
+        def _dans(v, t):
+            v &= _larg[t]
+            return v - _larg[t] - 1 if v & _signe.get(t, 0) else v
+        for k, it in enumerate(corps):
+            if not isinstance(it, Quad):
+                continue
+            if it.op == "=" and it.a1 is not None and it.a1.kind == OperandKind.TEMP \
+                    and defs.get(it.a1.raw) == 1 and _type(it.a1) in _larg:
+                v = _vaut(it.a2, k)
+                if v is not None:
+                    val[it.a1.raw] = _dans(v, _type(it.a1))
+                elif it.a2 is not None and it.a2.raw in prod and _type(it.a1) in (8, 9) \
+                        and _lect.get(it.a1.raw) == 1:
+                    s = next((x for x in corps[k + 1:] if isinstance(x, Quad) and x.op in ("<<", ">>")
+                              and x.a1 is not None and x.a1.raw == it.a1.raw), None)
+                    if s is not None and s.a2 is not None and s.a2.kind not in imm \
+                            and _vaut(s.a2, k) is None:
+                        kp, v = prod[it.a2.raw]
+                        n = Operand(OperandKind.IMM_LU, index=v & 0xFFFFFFFF, raw=f"#LU{v & 0xFFFFFFFF}")
+                        corps[k] = Quad("=", it.a1, n, it.re, it.line)
+                        if _lect.get(it.a2.raw) == 1:
+                            for o in (corps[kp].a1, corps[kp].a2):
+                                if o.kind == OperandKind.TEMP:
+                                    via.setdefault(o.raw, val[o.raw])
+                            corps[kp] = None
+                        _prod_w = True
+            elif it.op == "*" and it.re is not None and it.re.kind == OperandKind.TEMP \
+                    and defs.get(it.re.raw) == 1 and _type(it.re) in (5, 7):
+                g, d = _vaut(it.a1, k), _vaut(it.a2, k)
+                if g is not None and d is not None:
+                    prod[it.re.raw] = (k, _dans(g * d, _type(it.re)))
+        if _prod_w:
+            for it in corps:
+                if isinstance(it, Quad) and it.op == "=" and it.a1 is not None and it.a1.raw in via \
+                        and it.a2 is not None and it.a2.kind == OperandKind.TEMP and it.a2.raw in val:
+                    via.setdefault(it.a2.raw, val[it.a2.raw])
+    change = _prod_w
     for k, it in enumerate(corps):
         if not isinstance(it, Quad) or it.op != "*" or _type(it.re) not in (2, 3):
             continue
@@ -23377,7 +26900,8 @@ def _produit_octet_locale_p2(fn: Function, mod: Module = None) -> Function:
                 break
     if not change:
         return fn
-    for _tour in range(2):
+    corps = [it for it in corps if it is not None]
+    for _tour in range(3 if _via_op or _prod_w else 2):
         lus = set()
         for it in corps:
             if not isinstance(it, Quad):
@@ -23397,6 +26921,10 @@ def _produit_octet_locale_p2(fn: Function, mod: Module = None) -> Function:
                 while isinstance(o, Operand):
                     lus.add(o.raw)
                     o = o.base
+        for k, it in enumerate(corps):
+            if it is not None and isinstance(it, Quad) and it.op != "=" and it.re is not None \
+                    and it.re.raw in _via_op and it.re.raw not in lus:
+                corps[k] = None
         for k, it in enumerate(corps):
             if it is None or not isinstance(it, Quad) or it.op != "=" or it.a1 is None:
                 continue
@@ -23548,6 +27076,15 @@ def _code_inaccessible(fn: Function) -> Function:
 
 _TRANSFORMEE = [0]
 
+def _taille_type_module(mod, t):
+    vus = set()
+    while t is not None and t not in vus and (t in mod.typedefs or t in mod.qualified_types):
+        vus.add(t)
+        t = mod.typedefs.get(t) or mod.qualified_types.get(t)
+    if t is None:
+        return None
+    return 4 if t in mod.ptr_types else type_size(t)
+
 def _compiler_transformee(*a, **k):
     _TRANSFORMEE[0] += 1
     try:
@@ -23561,10 +27098,73 @@ def _select_function_brut(fn: Function, mod: Module, _sans_ivsr: bool = False,
     fn = _cmp_constante_a_droite(fn)
     fn = _test_entree_constant(fn)
     fn = _code_inaccessible(fn)
+    fn = _compose_largeurs(fn, mod)
+    fn = _produit32_deref(fn, mod)
     fn = _param32_locale(fn, mod)
     fn = _locale_constante(fn, mod)
     fn = _produit_octet_locale_p2(fn, mod)
+    fn = _bits_bas_16(fn, mod)
     _geante = len(fn.body) > int(_genv("V2_BASE_COMMUNE_DOUBLE_MAX", "3000"))
+    _nic = _genv("V2_NO_INDICE_COMMUN", "")
+    if not _sans_cse and not _sans_ivsr and _TRANSFORMEE[0] == 0 and not _geante \
+            and not getattr(fn, "_sans_indice_commun", False) and not getattr(fn, "_sans_base_commune", False) \
+            and not (_nic and (_nic == "1" or fn.name.lstrip("_") in _nic.split(","))):
+        from indice_commun import indice_commun_fonction
+        fn_ic = indice_commun_fonction(fn, lambda t: _taille_type_module(mod, t))
+        if fn_ic is not fn:
+            import copy as _copy
+            from module_asm import _BASES as _bases_mod
+            _c0 = {a: getattr(mod, a, b) for a, b in _bases_mod}
+            fn_o = _copy.copy(fn)
+            fn_o._sans_indice_commun = True
+            fn_ic._sans_indice_commun = True
+
+            def _version(f_):
+                try:
+                    r = _select_function_brut(f_, mod, _sans_ivsr, _sans_cse)
+                    if _adresses_entamees(_lignes_jugees(*r)):
+                        r = None
+                except SelectError:
+                    r = None
+                c = {a: getattr(mod, a, b) for a, b in _bases_mod}
+                for a, v in _c0.items():
+                    setattr(mod, a, v)
+                return r, c
+            res_ic, _c1 = _version(fn_ic)
+            try:
+                res_o = _select_function_brut(fn_o, mod, _sans_ivsr, _sans_cse)
+            except SelectError:
+                if res_ic is None:
+                    raise
+                res_o = None
+            if _genv("V2_SONDE_INDICE_COMMUN"):
+                with open(_genv("V2_SONDE_INDICE_COMMUN"), "a", encoding="utf-8") as _fs:
+                    _fs.write("\t".join(str(x) for x in (fn.name, *(
+                        (_taille_octets(r[0]), _cadre_pile(r[0])) if r is not None else (-1, -1)
+                        for r in (res_ic, res_o)))) + "\n")
+
+            def _mieux(r):
+                return r is not None and (res_o is None or (
+                    _taille_octets(r[0]) < _taille_octets(res_o[0])
+                    and _cadre_pile(r[0]) <= _cadre_pile(res_o[0])))
+            _c2 = {a: getattr(mod, a, b) for a, b in _bases_mod}
+            if not _mieux(res_ic) and res_o is not None and fn_ic._n_indices_communs > 1:
+                for a, v in _c0.items():
+                    setattr(mod, a, v)
+                fn_1 = indice_commun_fonction(fn, lambda t: _taille_type_module(mod, t), 1)
+                fn_1._sans_indice_commun = True
+                res_ic, _c1 = _version(fn_1)
+                if _genv("V2_SONDE_INDICE_COMMUN"):
+                    with open(_genv("V2_SONDE_INDICE_COMMUN"), "a", encoding="utf-8") as _fs:
+                        _fs.write(f"{fn.name}\tseul\t" + (f"{_taille_octets(res_ic[0])}\t{_cadre_pile(res_ic[0])}"
+                                                          if res_ic else "refus") + "\n")
+            if _mieux(res_ic):
+                for a, v in _c1.items():
+                    setattr(mod, a, v)
+                return res_ic
+            for a, v in _c2.items():
+                setattr(mod, a, v)
+            return res_o
     if not _sans_cse and not _sans_ivsr and _TRANSFORMEE[0] == 0 \
             and not (_geante and not _genv("V2_NO_BASE_COMMUNE_GEANTE_PILE")) \
             and not getattr(fn, "_sans_base_commune", False) \
@@ -23685,8 +27285,27 @@ def _select_function_brut(fn: Function, mod: Module, _sans_ivsr: bool = False,
     _modes = [(True, False, None), (False, False, None), (False, True, None)]
     if not _genv("V2_NO_REPLI_RESERVE"):
         _modes += [(False, False, frozenset((_r,))) for _r in ("IY", "IX", "DE", "BC", "HL")]
+    _ncr = _genv("V2_NO_COPIE_CHAINE_EN_REPLI", "")
+    _ncr = bool(_ncr) and (_ncr == "1" or fn.name.lstrip("_") in _ncr.split(","))
+    _modes = [m + (_ncr,) for m in _modes]
+    if not _ncr:
+        _modes += [m[:3] + (True,) for m in _modes]
     _err0 = None
-    for _spill, _gc, _ex in _modes:
+    _nfp = _genv("V2_NO_FILET_PERIME", "")
+    _filet = not (_nfp and (_nfp == "1" or fn.name.lstrip("_") in _nfp.split(",")))
+    _ao_avant = _COPIE_CHAINE_PERMISE[0]
+    try:
+        return _select_modes(fn, mod, _modes, _filet)
+    finally:
+        _COPIE_CHAINE_PERMISE[0] = _ao_avant
+
+_COPIE_CHAINE_PERMISE = [True]
+
+def _select_modes(fn, mod, _modes, _filet):
+    _err0 = None
+    _repli = None
+    for _spill, _gc, _ex, _ao in _modes:
+        _COPIE_CHAINE_PERMISE[0] = _ao
         try:
             if _gc and _TRANSFORMEE[0] > 0 \
                     and _genv("V2_SANS_GC_TRANSFORMEE"):
@@ -23695,10 +27314,12 @@ def _select_function_brut(fn: Function, mod: Module, _sans_ivsr: bool = False,
                                 spill_idiome=_spill, callee_exclus=_ex)
             lines = sel.select()
         except SelectError as _e:
-            if (_spill, _gc) == (False, True) and _ex is None:
+            if (_spill, _gc) == (False, True) and _ex is None and _err0 is None:
                 _err0 = _e
-            if (_spill, _gc, _ex) != _modes[-1]:
+            if (_spill, _gc, _ex, _ao) != _modes[-1]:
                 continue
+            if _repli is not None:
+                break
             if _err0 is not None:
                 raise _err0
             raise
@@ -23741,7 +27362,24 @@ def _select_function_brut(fn: Function, mod: Module, _sans_ivsr: bool = False,
                     lines, sel = lines_b, sel_b
             except SelectError:
                 pass
+        if _iz_ecrit_non_sauve(fn, lines, sel):
+            try:
+                sel_b = InstrSelector(_tac_intact(fn), mod, use_graph_coloring=_gc,
+                                      spill_idiome=_spill, callee_exclus=_ex,
+                                      force_sauve=tuple(dict.fromkeys(
+                                          tuple(getattr(sel, "_force_sauve", ())) + ("IZ",))))
+                lines_b = sel_b.select()
+                if not _iz_ecrit_non_sauve(fn, lines_b, sel_b):
+                    lines, sel = lines_b, sel_b
+            except SelectError:
+                pass
+        if _filet and lectures_perimees.fautes(sel):
+            _repli = _repli or (lines, sel)
+            continue
         return _retour_octet_etendu(lines, sel)
+    if _repli is None or _TRANSFORMEE[0] > 0:
+        raise _err0 or SelectError("lecture périmée dans tous les modes")
+    return _retour_octet_etendu(*_repli)
 
 def _xiz_haut_ecrit_non_sauve(fn, lines, sel) -> bool:
     if fn.is_interrupt or _genv("V2_NO_SAUVE_XIZ_LARGEUR"):
@@ -23763,6 +27401,29 @@ def _xiz_haut_ecrit_non_sauve(fn, lines, sel) -> bool:
         else:
             continue
         if dst in ("XIZ", "QIZ", "QIZL", "QIZH"):
+            return True
+    return False
+
+def _iz_ecrit_non_sauve(fn, lines, sel) -> bool:
+    if fn.is_interrupt or _genv("V2_NO_SAUVE_IZ_ECRIT"):
+        return False
+    for l in lines:
+        c = l.split(";")[0].strip().replace(" ", "\t")
+        if c in ("push\tIZ", "push\tXIZ", "push\tQIZ"):
+            return False
+    for l in lines:
+        parts = l.strip().split(None, 1)
+        if len(parts) < 2 or parts[0].endswith(":"):
+            continue
+        mn = parts[0]
+        ops = [o.strip() for o in parts[1].split(";")[0].split(",")]
+        if mn in _ECRIT_DEST_2 and len(ops) == 2:
+            dst = ops[-1]
+        elif mn in _ECRIT_DEST_1 or mn in _ECRIT_DEST_2:
+            dst = ops[0]
+        else:
+            continue
+        if dst in ("IZ", "IZL", "IZH", "XIZ", "QIZ", "QIZL", "QIZH"):
             return True
     return False
 
@@ -23997,10 +27658,27 @@ def _sans_sauvegarde_inutile(fn, mod, lines, sel):
     lines = _sym_plus_k(lines)
     lines = _add_imm_lda(lines)
     lines = _copie_x_directe(lines)
+    lines = _saut_vers_saut(lines)
+    lines = _aller_retour_copie(lines)
     lines = _lda_k_dans_acces(lines)
+    lines = _haut16_par_q(lines)
+    lines = _alu32_mot_bas(lines)
+    lines = _or_extz_16(lines)
+    lines = _octet_haut_par_h(lines, any(
+        isinstance(it, Quad) and it.op == "=" and it.a1 is not None and it.a1.kind == OperandKind.RETREG
+        for it in fn.body))
     lines = _extension_morte(lines, any(
         isinstance(it, Quad) and it.op == "=" and it.a1 is not None and it.a1.kind == OperandKind.RETREG
         for it in fn.body))
+    lines = _ecriture_morte(lines)
+    lines = _lecture_fusionnee(lines)
+    lines = _decale1_par_add(lines)
+    lines = _copie_avant_adresse(lines)
+    lines = _octet_range_direct(lines)
+    lines = _case_deja_en_registre(lines)
+    lines = _ecriture_morte(lines)
+    lines = _regles_superopt(lines)
+    lines = _ecriture_morte(lines)
     if not getattr(fn, "is_interrupt", False):
         from slots_en_q import compacter_cadre
         lines = compacter_cadre(lines, fn.name, getattr(sel, "_frame_size", 0),
@@ -24305,6 +27983,321 @@ def _extension_morte(lines, rend_valeur=True):
             out[i] = None
     return [l for l in out if l is not None]
 
+_Q_OCTETS = {"WA": ("A", "W"), "BC": ("C", "B"), "DE": ("E", "D"), "HL": ("L", "H"),
+             "IX": ("IXL", "IXH"), "IY": ("IYL", "IYH"), "IZ": ("IZL", "IZH")}
+_LIT_DRAPEAUX = {"adc", "sbc", "adcb", "sbcb", "adcw", "sbcw", "scc", "rl", "rr", "daa", "ccf"}
+_Q_SUR_LIGNE = {"ld", "lda", "add", "sub", "and", "or", "xor", "cp", "sll", "sla", "srl", "sra", "extz", "exts",
+                "push", "ldw", "ldb", "andw", "orw", "addw", "subw", "cpw", "cpb", "ldl"}
+
+def _pred_drapeaux_morts(mn, ops, corps):
+    if mn in ("j", "jr", "jrl", "jp"):
+        return "non" if len(ops) == 2 else None
+    if mn == "ret":
+        return "non" if ops else "sur"
+    if mn in _LIT_DRAPEAUX or mn.startswith(("adc", "sbc")):
+        return "non"
+    if mn in _POSE_DRAPEAUX or mn.startswith(("cal", "reti")):
+        return "sur"
+    if mn in ("ld", "lda", "push", "pop", "pushw", "pushb", "ldw", "ldb", "ldl", "extz", "exts"):
+        return None
+    if mn in ("inc", "dec", "incw", "decw", "incb", "decb"):
+        return None
+    return "non"
+
+def _haut16_par_q(lines):
+    if _genv("V2_NO_HAUT16_PAR_Q"):
+        return lines
+    out = list(lines)
+    publics = set((_genv("V2_ASM_PUBLICS", "") or "").split(","))
+
+    def decoupe(l):
+        c = l.split(";")[0].strip()
+        if not c or c.endswith(":"):
+            return c, None, []
+        p = c.split(None, 1)
+        return c, p[0].lower(), ([o.strip() for o in p[1].split(",")] if len(p) > 1 else [])
+
+    for i in range(len(lines)):
+        c, mn, ops = decoupe(lines[i])
+        if mn != "srl" or len(ops) != 2 or ops[0] not in ("0x0", "0", "16", "0x10") \
+                or not ops[1].startswith("X") or ops[1][1:] not in _Q_OCTETS:
+            continue
+        r = ops[1][1:]
+        lo, hi = _Q_OCTETS[r]
+        haut = {"X" + r, "Q" + r, "Q" + lo, "Q" + hi}
+        bas_ou_haut = haut | {r, lo, hi}
+
+        def touche(o, fam):
+            return bool(set(re.findall(r"[A-Z]+", o.upper())) & fam)
+        q_mort, tache, ok, j = False, True, False, i + 1
+        while j < len(lines) and j < i + 16:
+            c2, m2, o2 = decoupe(lines[j])
+            if m2 is None:
+                if c2.endswith(":"):
+                    ok = q_mort and (not tache or _parcours_sur(lines, j, _pred_drapeaux_morts))
+                    break
+                j += 1
+                continue
+            if m2 in _LIT_DRAPEAUX or m2.startswith(("adc", "sbc")) or (m2 in ("j", "jr", "jrl", "jp", "ret")
+                                                                         and len(o2) == 2 - (m2 == "ret")):
+                if tache:
+                    break
+            if q_mort:
+                if not tache:
+                    ok = True
+                    break
+                if m2 in _POSE_DRAPEAUX:
+                    ok = True
+                    break
+                if m2 not in ("ld", "lda", "push", "pop", "pushw", "pushb", "ldw", "ldb", "ldl", "extz", "exts"):
+                    ok = _parcours_sur(lines, j, _pred_drapeaux_morts)
+                    break
+                j += 1
+                continue
+            if (m2 == "ret" and not o2 and r != "HL") \
+                    or (m2 in ("cal", "calr") and len(o2) == 1 and o2[0].startswith("_")
+                        and "C9H" not in o2[0].upper() and o2[0] not in publics and r in ("WA", "BC", "DE", "HL")):
+                ok = True
+                break
+            if m2 not in _Q_SUR_LIGNE and m2 != "pop":
+                break
+            if not any(touche(o, haut) for o in o2):
+                if any(touche(o, bas_ou_haut) for o in o2) and m2 in ("push",):
+                    break
+                if m2 in _POSE_DRAPEAUX:
+                    tache = False
+                j += 1
+                continue
+            if (m2 in ("ld", "lda") and len(o2) == 2 and o2[0] == "X" + r and not touche(o2[1], bas_ou_haut)) \
+                    or (m2 in ("extz", "exts") and o2 == ["X" + r]) or (m2 == "pop" and o2 == ["X" + r]):
+                q_mort = True
+                j += 1
+                continue
+            if m2 in ("sll", "sla") and len(o2) == 2 and o2[1] == "X" + r and re.fullmatch(r"0x[0-9a-fA-F]+|\d+", o2[0]):
+                tache = True
+                j += 1
+                continue
+            if m2 in ("add", "sub", "and", "or", "xor") and len(o2) == 2 and o2[0] == "X" + r \
+                    and not touche(o2[1], haut):
+                tache = True
+                j += 1
+                continue
+            break
+        if not ok:
+            continue
+        ind = lines[i][:len(lines[i]) - len(lines[i].lstrip())] or "\t"
+        out[i] = f"{ind}ld{TAB}{r},Q{r}"
+        if i > 0 and out[i - 1] is not None:
+            _c, mp, op = decoupe(out[i - 1])
+            if mp == "ld" and len(op) == 2 and op[0] == "X" + r and op[1].startswith("X") \
+                    and op[1][1:] in _Q_OCTETS and op[1] != op[0]:
+                out[i - 1] = None
+                out[i] = f"{ind}ld{TAB}{r},Q{op[1][1:]}"
+    return [l for l in out if l is not None]
+
+def _alu32_mot_bas(lines):
+    if _genv("V2_NO_ALU32_MOT_BAS"):
+        return lines
+    out = list(lines)
+    for i in range(len(lines)):
+        c = lines[i].split(";")[0].strip()
+        p = c.split(None, 1)
+        if len(p) != 2 or p[0].lower() not in ("and", "or", "xor"):
+            continue
+        ops = [o.strip() for o in p[1].split(",")]
+        if len(ops) != 2 or not ops[0].startswith("X") or ops[0][1:] not in _Q_OCTETS:
+            continue
+        try:
+            v = int(ops[1], 0) & 0xFFFFFFFF
+        except ValueError:
+            continue
+        mn = p[0].lower()
+        if (v >> 16) != (0xFFFF if mn == "and" else 0):
+            continue
+        if not _parcours_sur(lines, i + 1, _pred_drapeaux_morts):
+            continue
+        ind = lines[i][:len(lines[i]) - len(lines[i].lstrip())] or "\t"
+        out[i] = f"{ind}{mn}{TAB}{ops[0][1:]},0x{v & 0xFFFF:x}"
+    return out
+
+def _or_extz_16(lines):
+    if _genv("V2_NO_OR_EXTZ_16"):
+        return lines
+
+    def dec(l):
+        c = l.split(";")[0].strip()
+        p = c.split(None, 1)
+        if len(p) != 2:
+            return None, []
+        return p[0].lower(), [o.strip() for o in p[1].split(",")]
+
+    def ind(l):
+        return l[:len(l) - len(l.lstrip())] or "\t"
+
+    def x32(o):
+        return o[1:] if o.startswith("X") and o[1:] in _Q_OCTETS else None
+
+    out = list(lines)
+    for i in range(len(lines) - 1):
+        mn, ops = dec(lines[i])
+        if mn not in ("sll", "sla") or len(ops) != 2 or not ops[0][:1].isdigit() or x32(ops[1]) is None:
+            continue
+        mn2, ops2 = dec(lines[i + 1])
+        if mn2 != "extz" or ops2 != [ops[1]]:
+            continue
+        if _parcours_sur(lines, i + 2, _pred_drapeaux_morts):
+            out[i] = f"{ind(lines[i])}{mn}{TAB}{ops[0]},{ops[1][1:]}"
+    lines = out
+    out = list(lines)
+    i = 0
+    while i < len(lines) - 2:
+        mn, ops = dec(lines[i])
+        r = x32(ops[0]) if mn == "extz" and len(ops) == 1 else None
+        if r is None:
+            i += 1
+            continue
+        XR = "X" + r
+        mn1, ops1 = dec(lines[i + 1])
+        mn2, ops2 = dec(lines[i + 2])
+        if mn1 == "ld" and len(ops1) == 2 and ops1[1] == XR and x32(ops1[0]) not in (None, r) \
+                and mn2 in ("or", "xor") and len(ops2) == 2 and ops2[0] == ops1[0] \
+                and x32(ops2[1]) not in (None, r, x32(ops1[0])) \
+                and _parcours_sur(lines, i + 3, _pred_drapeaux_morts):
+            if _x_mort_voies(lines, i + 3, XR, voies0=frozenset({2, 3})):
+                out[i] = None
+            out[i + 1] = f"{ind(lines[i + 1])}ld{TAB}{ops1[0]},{ops2[1]}"
+            out[i + 2] = f"{ind(lines[i + 2])}{mn2}{TAB}{x32(ops1[0])},{r}"
+            i += 3
+            continue
+        s = x32(ops1[1]) if mn1 in ("or", "xor") and len(ops1) == 2 and ops1[0] == XR else None
+        if s is not None and s != r and mn2 == "ld" and ops2 == ["X" + s, XR] \
+                and _parcours_sur(lines, i + 3, _pred_drapeaux_morts) \
+                and _x_mort_voies(lines, i + 3, XR):
+            out[i] = None
+            out[i + 1] = f"{ind(lines[i + 1])}{mn1}{TAB}{s},{r}"
+            out[i + 2] = None
+            i += 3
+            continue
+        if s is not None and s != r and mn2 == "ld" and len(ops2) == 2:
+            fam_r = set(_voies_x(XR))
+            fam_s = set(_voies_x("X" + s))
+            m = re.fullmatch(r"\(" + XR + r"([+-]0x[0-9A-Fa-f]+|[+-]\d+)?\)", ops2[1])
+            dst = set(re.findall(r"[A-Z]+", ops2[0].upper()))
+            if m and not ops2[0].startswith("(") and not (dst & fam_r) \
+                    and (not (dst & fam_s) or ops2[0] in fam_s) \
+                    and _parcours_sur(lines, i + 2, _pred_drapeaux_morts) \
+                    and _x_mort_voies(lines, i + 3, XR) \
+                    and _x_mort_voies(lines, i + 2, "X" + s, voies0=frozenset({0, 1})):
+                out[i] = None
+                out[i + 1] = f"{ind(lines[i + 1])}{mn1}{TAB}{s},{r}"
+                out[i + 2] = f"{ind(lines[i + 2])}ld{TAB}{ops2[0]},(X{s}{m.group(1) or ''})"
+                i += 3
+                continue
+        i += 1
+    return [l for l in out if l is not None]
+
+def _pred_case_pile_morte(d, n):
+    def largeur(mn, ops):
+        for o in ops:
+            o = o.strip()
+            if o in _FAM_X or (o.startswith("X") and o[1:] in _Q_OCTETS):
+                return 4
+            if o in _Q_OCTETS or o.startswith("Q"):
+                return 2
+            if len(o) == 1 and o in "AWCBEDLH":
+                return 1
+        if mn.endswith("w"):
+            return 2
+        if mn.endswith("b"):
+            return 1
+        return 4
+
+    def morte(mn, ops, corps):
+        if mn == "ret" and not ops:
+            return "sur"
+        _m = re.fullmatch(r"XSP\+(0x[0-9a-fA-F]+|\d+)", ops[1]) if mn == "lda" and len(ops) == 2 and ops[0] == "XSP" \
+            else None
+        if _m is None and mn == "inc" and len(ops) == 2 and ops[1] == "XSP":
+            _m = re.fullmatch(r"(0x[0-9a-fA-F]+|\d+)", ops[0])
+        if _m is not None:
+            return "sur" if int(_m.group(1), 0) >= d + n else "non"
+        if "XSP" not in corps.upper():
+            if mn in ("push", "pop", "pushw", "popw", "pushb", "popb", "link", "unlk", "swi", "reti", "retd") \
+                    or mn.startswith(("cal", "ret")):
+                return "non"
+            return None
+        acces = re.findall(r"\(XSP(?:\+(0x[0-9a-fA-F]+|\d+))?\)", corps)
+        if not acces or any(("XSP" in o.upper() and not o.strip().startswith("(")) for o in ops):
+            return "non"
+        w = largeur(mn, ops)
+        for k in acces:
+            dd = int(k, 0) if k else 0
+            if dd < d + n and d < dd + w:
+                if mn == "ld" and len(ops) == 2 and ops[0].startswith("(") and dd == d and w >= n \
+                        and "XSP" not in ops[1].upper():
+                    return "sur"
+                return "non"
+        return None
+    return morte
+
+def _octet_haut_par_h(lines, rend_valeur=True):
+    if _genv("V2_NO_OCTET_HAUT_PAR_H"):
+        return lines
+
+    def dec(l):
+        c = l.split(";")[0].strip()
+        p = c.split(None, 1)
+        if len(p) != 2:
+            return None, []
+        return p[0].lower(), [o.strip() for o in p[1].split(",")]
+
+    def banc(o):
+        b = o[1:] if o.startswith("X") else o
+        return b if b in ("WA", "BC", "DE", "HL") else None
+
+    def ind(l):
+        return l[:len(l) - len(l.lstrip())] or "\t"
+    cadre_adresse = False
+    for l in lines:
+        mn_, ops_ = dec(l)
+        if ops_ and ops_[0] != "XSP" and any("XSP" in o.upper() and not o.startswith("(") for o in ops_[1:]):
+            cadre_adresse = True
+            break
+    out = list(lines)
+    i = 0
+    while i < len(lines) - 1:
+        mn, ops = dec(lines[i])
+        mn1, ops1 = dec(lines[i + 1])
+        mn2, ops2 = dec(lines[i + 2]) if i + 2 < len(lines) else (None, [])
+        forme = None
+        if mn == "ld" and len(ops) == 2 and banc(ops[0]) and banc(ops[1]) and banc(ops[0]) != banc(ops[1]) \
+                and ops[0].startswith("X") == ops[1].startswith("X") \
+                and mn1 in ("srl", "sra") and ops1 == ["0x8", ops[0]] \
+                and mn2 == "ld" and len(ops2) == 2 and ops2[1] == _Q_OCTETS[banc(ops[0])][0]:
+            forme, s, r, b, fin = 3, banc(ops[0]), banc(ops[1]), ops2[0], i + 3
+        elif mn in ("srl", "sra") and len(ops) == 2 and ops[0] == "0x8" and banc(ops[1]) \
+                and mn1 == "ld" and len(ops1) == 2 and ops1[1] == _Q_OCTETS[banc(ops[1])][0]:
+            forme, s, r, b, fin = 2, banc(ops[1]), banc(ops[1]), ops1[0], i + 2
+        if forme is None and not cadre_adresse and mn in ("srl", "sra") and len(ops) == 2 and ops[0] == "0x8" \
+                and ops[1].startswith("X") \
+                and banc(ops[1]) and mn1 == "ld" and len(ops1) == 2 and ops1[1] == ops[1] \
+                and re.fullmatch(r"\(XSP(\+0x[0-9a-fA-F]+)?\)", ops1[0]) and mn2 == "ld" and len(ops2) == 2 \
+                and ops2[1] == ops1[0] and len(ops2[0]) == 1:
+            d = int((ops1[0][5:-1] or "0x0").lstrip("+"), 16)
+            if _parcours_sur(lines, i + 3, _pred_case_pile_morte(d, 4)):
+                forme, s, r, b, fin = 4, banc(ops[1]), banc(ops[1]), ops2[0], i + 3
+        if forme is not None and b in ("A", "W", "C", "B", "E", "D", "L", "H") \
+                and b not in _Q_OCTETS[s] and b not in _Q_OCTETS[r] \
+                and _parcours_sur(lines, fin, _pred_drapeaux_morts) \
+                and _x_mort_voies(lines, fin, "X" + s, hl_rendu=rend_valeur):
+            for k in range(i, fin):
+                out[k] = None
+            out[fin - 1] = f"{ind(lines[fin - 1])}ld{TAB}{b},{_Q_OCTETS[r][1]}"
+            i = fin
+            continue
+        i += 1
+    return [l for l in out if l is not None]
+
 _RE_SYM_K = re.compile(r"^(_\w+)(?:\s*\+\s*(0x[0-9A-Fa-f]+|\d+))?$")
 
 def _sym_plus_k(lines):
@@ -24437,7 +28430,7 @@ def _voies_x(x):
         lo, hi = b[1], b[0]
     return {x: {0, 1, 2, 3}, b: {0, 1}, lo: {0}, hi: {1}, "Q" + b: {2, 3}, "Q" + lo: {2}, "Q" + hi: {3}}
 
-def _x_mort_voies(lines, i0, x, budget=3000, voies0=frozenset({0, 1, 2, 3}), lecture_sure=False):
+def _x_mort_voies(lines, i0, x, budget=3000, voies0=frozenset({0, 1, 2, 3}), lecture_sure=False, hl_rendu=True):
     voies = _voies_x(x)
     labs = {}
     for k, l in enumerate(lines):
@@ -24478,7 +28471,7 @@ def _x_mort_voies(lines, i0, x, budget=3000, voies0=frozenset({0, 1, 2, 3}), lec
                     continue
                 vivs = frozenset()
             elif mn == "ret" and not ops:
-                if x in ("XHL", "XIZ"):
+                if x == "XIZ" or (x == "XHL" and hl_rendu):
                     return False
                 vivs = frozenset()
             elif mn in ("j", "jr", "jrl", "jp") and ops and not ops[-1].startswith(("X", "(")):
@@ -24502,7 +28495,7 @@ def _x_mort_voies(lines, i0, x, budget=3000, voies0=frozenset({0, 1, 2, 3}), lec
                 if mn != "pop" and lues(ops[1]) & vivs:
                     return False
                 vivs = vivs - voies[ops[0]]
-            elif mn in ("ld", "lda", "ldb", "ldw", "push", "pushw", "pushb", "cp", "cpb", "cpw", "add", "sub",
+            elif mn in ("ld", "lda", "ldb", "ldw", "push", "pushw", "pushb", "pop", "cp", "cpb", "cpw", "add", "sub",
                         "and", "or", "xor", "inc", "dec", "incb", "decb", "incw", "decw", "extz", "exts", "sll",
                         "srl", "sla", "sra", "bit", "set", "res", "neg", "cpl", "scc", "addw", "subw", "andw",
                         "orw", "xorw", "cpl", "adc", "sbc", "nop", "ei", "di") \
@@ -24524,6 +28517,389 @@ def _x_mort_voies(lines, i0, x, budget=3000, voies0=frozenset({0, 1, 2, 3}), lec
             if not vivs:
                 break
     return True
+
+_R_BANQUE = {1: ("W", "A", "B", "C", "D", "E", "H", "L"), 2: ("WA", "BC", "DE", "HL", "IX", "IY", "IZ"),
+             4: ("XWA", "XBC", "XDE", "XHL", "XIX", "XIY", "XIZ")}
+_X_DE_R = {}
+for _x295k in ("XWA", "XBC", "XDE", "XHL", "XIX", "XIY", "XIZ"):
+    for _n295k, _v295k in _voies_x(_x295k).items():
+        if not _n295k.startswith("Q"):
+            _X_DE_R[_n295k] = (_x295k, frozenset(_v295k))
+del _x295k, _n295k, _v295k
+
+def _largeur_r(r):
+    for k, noms in _R_BANQUE.items():
+        if r in noms:
+            return k
+    return None
+
+def _decale1_par_add(lines):
+    if _genv("V2_NO_DECALE1_PAR_ADD"):
+        return lines
+    out = list(lines)
+    for i in range(len(lines)):
+        p = lines[i].split(";")[0].strip().split(None, 1)
+        if len(p) != 2 or p[0].lower() not in ("sll", "sla"):
+            continue
+        ops = [o.strip() for o in p[1].split(",")]
+        if len(ops) != 2 or ops[0] not in ("0x1", "1") or _largeur_r(ops[1]) is None:
+            continue
+        if not _parcours_sur(lines, i + 1, _pred_drapeaux_morts):
+            continue
+        ind = lines[i][:len(lines[i]) - len(lines[i].lstrip())] or "\t"
+        out[i] = f"{ind}add{TAB}{ops[1]},{ops[1]}"
+    return out
+
+_OP_FUSION_MEM = {"add", "adc", "sub", "sbc", "and", "or", "xor", "cp"}
+
+def _lecture_fusionnee(lines):
+    if _genv("V2_NO_LECTURE_FUSIONNEE"):
+        return lines
+    out = list(lines)
+    i = 0
+    while i < len(lines) - 1:
+        a = lines[i].split(";")[0].strip().split(None, 1)
+        b = lines[i + 1].split(";")[0].strip().split(None, 1)
+        if len(a) != 2 or len(b) != 2 or a[0].lower() != "ld" or b[0].lower() not in _OP_FUSION_MEM:
+            i += 1
+            continue
+        oa = [o.strip() for o in a[1].split(",")]
+        ob = [o.strip() for o in b[1].split(",")]
+        if len(oa) != 2 or len(ob) != 2 or not oa[1].startswith("(") or not oa[1].endswith(")") \
+                or ob[1] != oa[0] or ob[0] == oa[0]:
+            i += 1
+            continue
+        r, s, mem = oa[0], ob[0], oa[1]
+        lr = _largeur_r(r)
+        if lr is None or _largeur_r(s) != lr or r not in _X_DE_R or s not in _X_DE_R:
+            i += 1
+            continue
+        xr, voies_r = _X_DE_R[r]
+        xs, voies_s = _X_DE_R[s]
+        if xr == xs and voies_r & voies_s:
+            i += 1
+            continue
+        regs_mem = set(re.findall(r"[A-Z]+", mem.upper()))
+        if ("+)" in mem or "(-" in mem) and any(_X_DE_R.get(t, (None,))[0] == xr for t in regs_mem):
+            i += 1
+            continue
+        if not _x_mort_voies(lines, i + 2, xr, voies0=voies_r):
+            i += 1
+            continue
+        ind = lines[i + 1][:len(lines[i + 1]) - len(lines[i + 1].lstrip())] or "\t"
+        out[i] = None
+        out[i + 1] = f"{ind}{b[0].lower()}{TAB}{s},{mem}"
+        i += 2
+    return [l for l in out if l is not None]
+
+_OP_COPIE_AVANT_ADRESSE = {"or", "xor", "and", "add", "sub"}
+
+def _copie_avant_adresse(lines):
+    if _genv("V2_NO_COPIE_AVANT_ADRESSE"):
+        return lines
+
+    def dec(l):
+        p = l.split(";")[0].strip().split(None, 1)
+        if len(p) != 2:
+            return None, []
+        return p[0].lower(), [o.strip() for o in p[1].split(",")]
+
+    out = list(lines)
+    i = 0
+    while i < len(lines) - 2:
+        m0, o0 = dec(lines[i])
+        m1, o1 = dec(lines[i + 1])
+        m2, o2 = dec(lines[i + 2])
+        xt = o0[0] if m0 == "ld" and len(o0) == 2 else None
+        xs = o0[1] if xt else None
+        if xt not in _R_BANQUE[4] or xs not in _R_BANQUE[4] or xt == xs \
+                or m1 not in _OP_COPIE_AVANT_ADRESSE or len(o1) != 2 or o1[0] != xt[1:] or _largeur_r(o1[1]) != 2 \
+                or m2 != "ld" or len(o2) != 2 or o2[0].startswith("("):
+            i += 1
+            continue
+        fam_t, fam_s = set(_voies_x(xt)), set(_voies_x(xs))
+        r, d = o1[1], o2[0]
+        mem = re.fullmatch(r"\(" + xt + r"([+-]0x[0-9A-Fa-f]+|[+-]\d+)?\)", o2[1])
+        if mem is None or r in fam_t or r in fam_s or d in fam_s or d not in _X_DE_R:
+            i += 1
+            continue
+        reste_t = frozenset({0, 1, 2, 3}) - (_X_DE_R[d][1] if _X_DE_R[d][0] == xt else frozenset())
+        if not _x_mort_voies(lines, i + 3, xs, voies0=frozenset({0, 1})) \
+                or (reste_t and not _x_mort_voies(lines, i + 3, xt, voies0=reste_t)):
+            i += 1
+            continue
+        ind = lines[i + 1][:len(lines[i + 1]) - len(lines[i + 1].lstrip())] or "\t"
+        out[i] = None
+        out[i + 1] = f"{ind}{m1}{TAB}{xs[1:]},{r}"
+        out[i + 2] = f"{ind}ld{TAB}{d},({xs}{mem.group(1) or ''})"
+        i += 3
+    return [l for l in out if l is not None]
+
+_FAM_A = {"A", "WA", "XWA", "QWA", "QA"}
+
+def _octet_range_direct(lines):
+    if _genv("V2_NO_OCTET_RANGE_DIRECT"):
+        return lines
+
+    def dec(l):
+        c = l.split(";")[0].strip()
+        if not c or c.endswith(":"):
+            return c, None, []
+        p = c.split(None, 1)
+        return c, p[0].lower(), ([o.strip() for o in p[1].split(",")] if len(p) > 1 else [])
+
+    def toks(o):
+        return set(re.findall(r"[A-Z]+", o.upper()))
+
+    out = list(lines)
+    for i in range(len(lines)):
+        _c, mn, ops = dec(lines[i])
+        if mn != "ld" or len(ops) != 2 or ops[0] != "A" or ops[1] not in ("B", "C", "D", "E", "H", "L"):
+            continue
+        r = ops[1]
+        fam_r = {n for n, v in _voies_x(_X_DE_R[r][0]).items() if v & _X_DE_R[r][1]}
+        ranges, j = [], i + 1
+        while j < len(lines) and j < i + 12:
+            c2, m2, o2 = dec(lines[j])
+            if m2 is None or m2 not in ("ld", "lda") or len(o2) != 2:
+                break
+            if m2 == "ld" and o2[1] == "A" and o2[0].startswith("(") and not (toks(o2[0]) & _FAM_A):
+                ranges.append(j)
+                j += 1
+                continue
+            if (toks(o2[0]) | toks(o2[1])) & _FAM_A:
+                break
+            if not o2[0].startswith("(") and (toks(o2[0]) & fam_r):
+                break
+            j += 1
+        if not ranges:
+            continue
+        if not _x_mort_voies(lines, ranges[-1] + 1, "XWA", voies0=frozenset({0})):
+            continue
+        out[i] = None
+        for k in ranges:
+            _c3, _m3, o3 = dec(lines[k])
+            ind = lines[k][:len(lines[k]) - len(lines[k].lstrip())] or "\t"
+            out[k] = f"{ind}ld{TAB}{o3[0]},{r}"
+    return [l for l in out if l is not None]
+
+_DEST_PREMIER = {"ld", "lda", "add", "sub", "and", "or", "xor", "adc", "sbc"}
+_DEST_DERNIER = {"sll", "srl", "sla", "sra", "rl", "rr", "rlc", "rrc", "inc", "dec", "incw", "decw", "incb", "decb"}
+
+def _case_deja_en_registre(lines):
+    if _genv("V2_NO_CASE_DEJA_EN_REGISTRE"):
+        return lines
+
+    def dec(l):
+        c = l.split(";")[0].strip()
+        if not c or c.endswith(":"):
+            return c, None, []
+        p = c.split(None, 1)
+        return c, p[0].lower(), ([o.strip() for o in p[1].split(",")] if len(p) > 1 else [])
+
+    def toks(o):
+        return set(re.findall(r"[A-Z]+", o.upper()))
+
+    for l in lines:
+        _c, mn, ops = dec(l)
+        if mn is None:
+            continue
+        if ops and ops[0] == "XSP" and mn in ("lda", "ld", "add", "sub"):
+            continue
+        if mn in ("inc", "dec") and len(ops) == 2 and ops[1] == "XSP":
+            continue
+        if any("XSP" in re.sub(r"\([^)]*\)", "", o.upper()) for o in ops):
+            return lines
+
+    def case(o):
+        m = re.fullmatch(r"\(XSP(?:\+(0x[0-9a-fA-F]+|\d+))?\)", o)
+        return None if m is None else (int(m.group(1), 0) if m.group(1) else 0)
+
+    def largeur(mn, ops, mem):
+        for o in ops:
+            if o is not mem and o in _X_DE_R:
+                return len(_X_DE_R[o][1])
+        return 2 if mn.endswith("w") else 1 if mn.endswith("b") else 4
+
+    out = list(lines)
+    for i in range(len(lines)):
+        _c, mn, ops = dec(out[i] if out[i] is not None else "")
+        if mn != "ld" or len(ops) != 2 or ops[0] not in _X_DE_R or case(ops[1]) is None:
+            continue
+        xr, voies_r = _X_DE_R[ops[0]]
+        w = len(voies_r)
+        if w not in (2, 4) or _largeur_r(ops[0]) not in (2, 4):
+            continue
+        d, adr, r = case(ops[1]), ops[1], ops[0]
+        fam = {n for n, v in _voies_x(xr).items() if v & voies_r}
+        j = i + 1
+        while j < len(lines) and j < i + 24:
+            c2, m2, o2 = dec(out[j] if out[j] is not None else "")
+            if out[j] is None or (m2 is None and not c2):
+                j += 1
+                continue
+            if m2 is None:
+                break
+            if any(re.search(r"\(-X|\+[:)]", o) and toks(o) & fam for o in o2) and not _genv("V2_NO_CASE_POST_INC"):
+                break
+            if m2 == "ld" and len(o2) == 2 and o2[1] == adr and o2[0] in _X_DE_R and _largeur_r(o2[0]) == _largeur_r(r):
+                ind = lines[j][:len(lines[j]) - len(lines[j].lstrip())] or "\t"
+                if o2[0] == r:
+                    out[j] = None
+                    j += 1
+                    continue
+                out[j] = f"{ind}ld{TAB}{o2[0]},{r}"
+                k = j + 1
+                _c4, m4, o4 = dec(lines[k]) if k < len(lines) else ("", None, [])
+                mm = re.fullmatch(re.escape(o2[0]) + r"\+(0x[0-9a-fA-F]+|\d+)", o4[1]) if m4 == "lda" and len(o4) == 2 \
+                    and o4[0] == o2[0] and _largeur_r(r) == 4 else None
+                if mm:
+                    out[j] = None
+                    out[k] = f"{ind}lda{TAB}{o2[0]},{r}+{mm.group(1)}"
+                break
+            if m2 in _DEST_PREMIER and len(o2) == 2:
+                dest = o2[0]
+            elif m2 in _DEST_DERNIER and o2:
+                dest = o2[-1]
+            elif m2 in ("extz", "exts", "neg", "cpl") and len(o2) == 1:
+                dest = o2[0]
+            elif m2 in ("cp", "cpw", "cpb", "bit", "ldw", "ldb", "nop"):
+                dest = o2[0] if m2 in ("ldw", "ldb") else None
+            else:
+                break
+            if any("XSP" in re.sub(r"\([^)]*\)", "", o.upper()) for o in o2):
+                break
+            if dest is not None:
+                e = case(dest)
+                if e is not None:
+                    if e < d + w and d < e + largeur(m2, o2, dest):
+                        break
+                elif not dest.startswith("(") and toks(dest) & fam:
+                    break
+            j += 1
+    return [l for l in out if l is not None]
+
+_NOM_VOIES_296 = {}
+for _x296 in ("XWA", "XBC", "XDE", "XHL", "XIX", "XIY", "XIZ"):
+    for _n296, _v296 in _voies_x(_x296).items():
+        _NOM_VOIES_296[_n296] = (_x296, frozenset(_v296))
+del _x296, _n296, _v296
+_SRC_SANS_EFFET_296 = re.compile(r"-?(0x[0-9a-fA-F]+|[0-9]+)|\(XSP(\+(0x[0-9a-fA-F]+|[0-9]+))?\)")
+
+def _redefini_en_ligne_droite(lines, i0, x, voies):
+    reste = set(voies)
+    noms = _voies_x(x)
+    for l in lines[i0:]:
+        c = l.split(";")[0].strip()
+        if not c:
+            continue
+        if c.endswith(":"):
+            return False
+        p = c.split(None, 1)
+        mn = p[0].lower()
+        if mn.startswith(("j", "cal", "ret", "swi", "djnz", "reti", "halt")):
+            return False
+        ops = [o.strip() for o in p[1].split(",")] if len(p) > 1 else []
+        lus = set()
+        for o in (ops[1:] if mn in ("ld", "lda") else ops):
+            for tk in re.findall(r"[A-Z]+", o.upper()):
+                lus |= set(noms.get(tk, ()))
+        if mn in ("ld", "lda", "pop") and ops and ops[0] in noms:
+            if lus & reste:
+                return False
+            reste -= set(noms[ops[0]])
+            if not reste:
+                return True
+            continue
+        if lus & reste:
+            return False
+    return False
+
+def _ecriture_morte(lines, final=False):
+    if _genv("V2_NO_ECRITURE_MORTE"):
+        return lines
+    if any("$" in l.split(";")[0] for l in lines):
+        return lines
+    out = list(lines)
+    for _passe in range(6):
+        change = False
+        i = 0
+        while i < len(out):
+            p = out[i].split(";")[0].strip().split(None, 1)
+            if len(p) == 2 and p[0].lower() in ("ld", "lda"):
+                ops = [o.strip() for o in p[1].split(",")]
+                if len(ops) == 2 and ops[0] in _NOM_VOIES_296 and (
+                        p[0].lower() == "lda" or ops[1] in _NOM_VOIES_296
+                        or _SRC_SANS_EFFET_296.fullmatch(ops[1])):
+                    x, v = _NOM_VOIES_296[ops[0]]
+                    if (final or x not in ("XIX", "XIY") or _redefini_en_ligne_droite(out, i + 1, x, v)) \
+                            and _x_mort_voies(out, i + 1, x, voies0=v):
+                        del out[i]
+                        change = True
+                        continue
+            i += 1
+        if not change:
+            break
+    return out
+
+def _regles_superopt(lines, final=False):
+    if _genv("V2_NO_REGLES_SUPEROPT"):
+        return lines
+    if any("$" in l.split(";")[0] for l in lines):
+        return lines
+    import superopt_regles as S
+    from asm900.encoder import encode_line
+    S.init(_voies_x)
+
+    def octets(ls):
+        try:
+            return sum(len(encode_line("\t" + S.normal(x)).data) for x in ls)
+        except Exception:
+            return None
+
+    def instr(l):
+        return l.startswith("\t") and l.split(";")[0].strip() and not l.split(";")[0].strip().endswith(":")
+
+    out = list(lines)
+    i, tours = 0, 0
+    while i < len(out) and tours < 20 * len(lines) + 100:
+        tours += 1
+        fait = False
+        for L in (3, 2):
+            w = out[i:i + L]
+            if len(w) < L or not all(instr(l) for l in w):
+                continue
+            r = S.abstraire(w)
+            if r is None:
+                continue
+            cle, li = r
+            for rep, vif, drap in S.REGLES.get(cle, ()):
+                if not drap and not _parcours_sur(out, i + L, _pred_drapeaux_morts):
+                    continue
+                ok = True
+                for k, X in enumerate(li.fam):
+                    morts = frozenset(v for v in range(4) if not (vif[k] >> v) & 1)
+                    if not morts:
+                        continue
+                    if not _x_mort_voies(out, i + L, X, voies0=morts) or (
+                            not final and X in ("XIX", "XIY") and not _redefini_en_ligne_droite(out, i + L, X, morts)):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                nouv = S.instancier(rep, li.fam, li.dep)
+                if nouv is None:
+                    continue
+                avant, apres = octets(w), octets(nouv)
+                if avant is None or apres is None or apres >= avant:
+                    continue
+                out[i:i + L] = ["\t" + x.replace(" ", "\t", 1) for x in nouv]
+                fait = True
+                break
+            if fait:
+                break
+        i = max(0, i - 2) if fait else i + 1
+    return out
 
 def _copie_x_directe(lines):
     if _genv("V2_NO_COPIE_X_DIRECTE"):
@@ -24743,6 +29119,124 @@ def _jonction_finale(fn, lines, sel):
         return sel.out
     finally:
         sel.out = avant
+
+_AR_R16 = {"WA": ("A", "W"), "BC": ("C", "B"), "DE": ("E", "D"), "HL": ("L", "H")}
+_AR_FENETRE = {"add", "sub", "and", "or", "xor", "adc", "sbc", "sll", "srl", "sra", "sla", "inc", "dec"}
+_AR_APRES = _AR_FENETRE | {"ld", "lda", "cp", "extz", "exts"}
+
+def _ar_parties(r):
+    lo, hi = _AR_R16[r]
+    return {r, "X" + r, "Q" + r, lo, hi, "Q" + lo, "Q" + hi}
+
+def _ar_decoder(l):
+    if not isinstance(l, str) or not l.startswith("\t"):
+        return None
+    s = l.split(";")[0].rstrip()
+    p = s[1:].split("\t", 1)
+    ops = [o.strip() for o in p[1].split(",")] if len(p) > 1 and p[1].strip() else []
+    return p[0], ops
+
+def _aller_retour_copie(lines):
+    if _genv("V2_NO_ALLER_RETOUR_COPIE"):
+        return lines
+    out = list(lines)
+    i = 0
+    while i < len(out):
+        d = _ar_decoder(out[i])
+        if not (d and d[0] == "ld" and len(d[1]) == 2 and d[1][0] in _AR_R16 and d[1][1] in _AR_R16
+                and d[1][0] != d[1][1]):
+            i += 1
+            continue
+        r1, r2 = d[1]
+        p1, p2 = _ar_parties(r1), _ar_parties(r2)
+        k, ecrit, ok = i + 1, False, False
+        while k < len(out) and k <= i + 7:
+            e = _ar_decoder(out[k])
+            if e is None:
+                break
+            mn, ops = e
+            if mn == "ld" and ops == [r2, r1]:
+                ok = True
+                break
+            if mn not in _AR_FENETRE or not ops or ops[-1 if mn in _DECAL_AR else 0] != r1 \
+                    or any("(" in o for o in ops):
+                break
+            toks = set(re.findall(r"[A-Za-z_]\w*", ",".join(ops)))
+            if (toks & p1) - {r1} or (toks & p2) - {r2} or (r2 in toks and ecrit):
+                break
+            ecrit = True
+            k += 1
+        if not ok:
+            i += 1
+            continue
+        mort = False
+        for m in range(k + 1, min(len(out), k + 12)):
+            e = _ar_decoder(out[m])
+            if e is None:
+                break
+            mn, ops = e
+            if mn not in _AR_APRES:
+                break
+            toks = set(re.findall(r"[A-Za-z_]\w*", ",".join(ops)))
+            if mn in ("ld", "lda") and len(ops) == 2 and ops[0] in (r1, "X" + r1) \
+                    and not (set(re.findall(r"[A-Za-z_]\w*", ops[1])) & p1):
+                mort = True
+                break
+            if toks & p1:
+                break
+        if not mort:
+            i += 1
+            continue
+        pat = re.compile(r"\b" + r1 + r"\b")
+        for j in range(i + 1, k):
+            mn, reste = out[j][1:].split("\t", 1)
+            out[j] = "\t" + mn + "\t" + pat.sub(r2, reste)
+        del out[k]
+        del out[i]
+    return out
+
+_DECAL_AR = {"sll", "srl", "sra", "sla", "inc", "dec"}
+
+_RE_SAUT_L = re.compile(r"^\tj\t(?:(\w+),)?(L\w+)(\s*;.*)?$")
+
+def _saut_vers_saut(lines):
+    if _genv("V2_NO_SAUT_VERS_SAUT"):
+        return lines
+    premiere = {}
+    attente = []
+    for l in lines:
+        s = str(l)
+        m = re.match(r"^(L\w+):", s)
+        if m:
+            attente.append(m.group(1))
+            continue
+        if not s.strip() or s.lstrip().startswith(";"):
+            continue
+        if attente:
+            mj = _RE_SAUT_L.match(s)
+            cible = mj.group(2) if mj and mj.group(1) is None else None
+            for e in attente:
+                premiere[e] = cible
+            attente = []
+    if not any(premiere.values()):
+        return lines
+
+    def _fin(e):
+        vus = {e}
+        while premiere.get(e) and premiere[e] not in vus:
+            e = premiere[e]
+            vus.add(e)
+        return e
+    out = []
+    for l in lines:
+        s = l if isinstance(l, str) else None
+        mj = _RE_SAUT_L.match(s) if s is not None else None
+        if mj and premiere.get(mj.group(2)):
+            f = _fin(mj.group(2))
+            if f != mj.group(2):
+                l = "\tj\t" + (mj.group(1) + "," if mj.group(1) else "") + f + (mj.group(3) or "")
+        out.append(l)
+    return out
 
 def _cumul_en_memoire(lines, sel):
     if sel is None or not hasattr(sel, "_peephole_cumul_en_memoire"):
@@ -24965,7 +29459,7 @@ def _appels_ixiy_vivants(lines) -> set:
             cond = len(parts) == 2 or mn == "djnz"
             if c in lab:
                 succ.append([lab[c]] + (nxt if cond else []))
-            elif c.startswith("_") or c.startswith("X"):
+            elif c.startswith("_") or c.startswith("X") and ("+" not in c or _genv("V2_NO_VIVACITE_SAUT_TABLE")):
                 succ.append(nxt if cond else [])
             else:
                 succ.append(sorted(set(lab.values())) + (nxt if cond else []))
@@ -24978,6 +29472,13 @@ def _appels_ixiy_vivants(lines) -> set:
             bas = _copie_puis_extz(ins[i][:2], ins[i + 1][:2])
             if bas is not None:
                 gk[i] = (bas, gk[i][1])
+    if precis and not _genv("V2_NO_COPIE_OCTET_HAUT_MORT"):
+        for i in range(n):
+            mn, ops, _k = ins[i]
+            p = [x.strip() for x in ops.split(",")] if ops else []
+            if mn == "ld" and len(p) == 2 and p[0] == "IZ" and p[1] in ("IX", "IY") \
+                    and _iz_haut_mort(ins, succ, i):
+                gk[i] = (_OCTETS_IXIY[p[1] + "L"], gk[i][1])
     viv = [frozenset()] * (n + 1)
     chg = True
     while chg:
@@ -25004,6 +29505,31 @@ for _f in ("IX", "IY"):
                       (_f + "H", (1,)), ("Q" + _f, (2, 3)), ("Q" + _f + "L", (2,)),
                       ("Q" + _f + "H", (3,))):
         _OCTETS_IXIY[_nom] = frozenset(f"{_f}{o}" for o in _oc)
+
+def _iz_haut_mort(ins, succ, i, budget=4000):
+    noms = {"IZ", "XIZ", "IZH"}
+    vus, pile = set(), list(succ[i])
+    while pile:
+        j = pile.pop()
+        if j in vus:
+            continue
+        vus.add(j)
+        budget -= 1
+        if budget < 0:
+            return False
+        mn, ops, _k = ins[j]
+        p = [x.strip() for x in ops.split(",")] if ops else []
+        if mn in ("ret", "reti", "retd"):
+            return False
+        if mn == "pop" and p and p[0] in ("IZ", "XIZ"):
+            continue
+        if mn in ("ld", "lda") and len(p) == 2 and p[0] in noms \
+                and not (set(re.findall(r"[A-Z][A-Z0-9]*", p[1].upper())) & noms):
+            continue
+        if set(re.findall(r"[A-Z][A-Z0-9]*", ops.upper())) & noms:
+            return False
+        pile.extend(succ[j])
+    return True
 
 def _copie_puis_extz(a, b):
     (mn, ops), (mn2, ops2) = a, b
@@ -25081,10 +29607,97 @@ def _poser_reperes_lignes(res):
         out.append(l)
     return (out,) + tuple(res[1:])
 
+_BANCS_INTERDITS: dict = {}
+_SANS_REGLES: dict = {}
+
 def _select_function_code(fn: Function, mod: Module, _sans_ivsr: bool = False,
                           _sans_cse: bool = False):
     _IXIY_A_SAUVER.pop(fn.name, None)
-    res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+    _SANS_REGLES.pop(fn.name, None)
+    _BANCS_INTERDITS.pop(fn.name, None)
+    lectures_perimees._FUSION.pop(fn.name, None)
+    lectures_perimees._MAISON.pop(fn.name, None)
+    try:
+        res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+    except SelectError as _refus:
+        if _genv("V2_NO_REPLI_DEREF"):
+            raise
+        res, _motif = None, str(_refus)
+        for tout in (False, True):
+            f2 = _derefs_en_temps(fn if _genv("V2_NO_REPLI_COMPOSE") else _compose_largeurs(fn, mod), mod, tout)
+            if f2 is fn:
+                continue
+            try:
+                res, fn = _select_function_brut(f2, mod, _sans_ivsr, _sans_cse), f2
+                break
+            except SelectError:
+                pass
+        if res is None and not _genv("V2_NO_REPLI_SANS_AILLEURS"):
+            for regles in (("k",), ("V2_NO_SHIFT_CHAINE_RESIDENT",), ("k", "V2_NO_SHIFT_CHAINE_RESIDENT")):
+                _SANS_REGLES[fn.name] = regles
+                try:
+                    res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+                    break
+                except SelectError:
+                    _SANS_REGLES.pop(fn.name, None)
+        if res is None and not _genv("V2_NO_REPLI_BANC_INTERDIT"):
+            _bi = _BANCS_INTERDITS.setdefault(fn.name, {})
+            for _ in range(8):
+                _mf = re.match(r"filet : (\w+) \((\w+)\) écrasé", _motif)
+                _ba = _mf and InstrSelector._R16_DE.get(_mf[2])
+                if not _ba or _ba in _bi.get(_mf[1], ()):
+                    break
+                _bi.setdefault(_mf[1], set()).add(_ba)
+                try:
+                    res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+                    break
+                except SelectError as _e:
+                    _motif = str(_e)
+            if res is None:
+                _BANCS_INTERDITS.pop(fn.name, None)
+        if res is None:
+            raise
+    if not _genv("V2_NO_MAISON_DE_CHAINE") and len(res) > 1 and res[1].__dict__.get("_maisons_lues"):
+        lectures_perimees._MAISON[fn.name] = set(res[1]._maisons_lues)
+        res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+    if not _genv("V2_NO_INDEX_FUSION") and len(res) > 1:
+        for _ in range(6):
+            perdus = lectures_perimees.index_perdus(res[1]) - lectures_perimees._FUSION.get(fn.name, set())
+            if not perdus:
+                break
+            lectures_perimees._FUSION.setdefault(fn.name, set()).update(perdus)
+            try:
+                res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
+            except SelectError:
+                break
+    if not _genv("V2_NO_DESCENTE_ADRESSE") and len(res) > 1:
+        for _ in range(4):
+            f = lectures_perimees.fautes(res[1]) + lectures_perimees.bases_perdues(res[1])
+            if not f:
+                break
+            f2 = _produit32_deref(_compose_largeurs(fn, mod), mod)
+            f2 = _descendre_adresses(f2, list(dict.fromkeys(x[1] for x in f)))
+            try:
+                r2 = _select_function_brut(f2, mod, _sans_ivsr, _sans_cse)
+            except SelectError:
+                break
+            if len(lectures_perimees.fautes(r2[1]) + lectures_perimees.bases_perdues(r2[1])) >= len(f) or lectures_perimees.index_perdus(r2[1]) - lectures_perimees.index_perdus(res[1]):
+                break
+            res, fn = r2, f2
+        if (lectures_perimees.fautes(res[1]) or lectures_perimees.bases_perdues(res[1])) \
+                and not _genv("V2_NO_REPLI_FAUTES"):
+            f1 = _compose_largeurs(fn, mod)
+            for f2 in (_derefs_en_temps(f1, mod, False), _derefs_en_temps(f1, mod, True)):
+                if f2 is f1:
+                    continue
+                try:
+                    r2 = _select_function_brut(f2, mod, _sans_ivsr, _sans_cse)
+                except SelectError:
+                    continue
+                if not (lectures_perimees.fautes(r2[1]) or lectures_perimees.bases_perdues(r2[1])
+                        or lectures_perimees.index_perdus(r2[1])):
+                    res, fn = r2, f2
+                    break
     if not _abi_ixiy():
         return res
     voulu: dict = {}
@@ -25092,13 +29705,26 @@ def _select_function_code(fn: Function, mod: Module, _sans_ivsr: bool = False,
         manque = {k: f for k, f in _appels_ixiy_vivants(res[0]).items()
                   if not f <= voulu.get(k, set())}
         if not manque:
-            return _sans_reperes_appel(res)
+            return _sans_reperes_appel(_finale_ixiy(fn, res, voulu))
         for k, f in manque.items():
             voulu[k] = voulu.get(k, set()) | f
         _IXIY_A_SAUVER[fn.name] = {k: set(f) for k, f in voulu.items()}
         res = _select_function_brut(fn, mod, _sans_ivsr, _sans_cse)
     _IXIY_A_SAUVER[fn.name] = "TOUS"
-    return _sans_reperes_appel(_select_function_brut(fn, mod, _sans_ivsr, _sans_cse))
+    return _sans_reperes_appel(_finale_ixiy(fn, _select_function_brut(fn, mod, _sans_ivsr, _sans_cse), None))
+
+def _finale_ixiy(fn, res, voulu):
+    if _genv("V2_NO_FINALE_IXIY"):
+        return res
+    avant = list(res[0])
+    lines = _ecriture_morte(avant, final=True)
+    lines = _regles_superopt(lines, final=True)
+    lines = _ecriture_morte(lines, final=True)
+    if lines == avant:
+        return res
+    if voulu is not None and any(not f <= voulu.get(k, set()) for k, f in _appels_ixiy_vivants(lines).items()):
+        return res
+    return (lines,) + tuple(res[1:])
 
 _REPERE_APPEL = re.compile(r"	;	APPEL\d+$")
 

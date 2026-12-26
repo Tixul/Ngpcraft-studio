@@ -54,11 +54,90 @@ _BASES = (("_synth_label_n", 50000), ("_saut_booleen_n", 7000000))
 _SEUIL_PARALLELE = 60
 _MOD_OUVRIER = None
 
+_COUT_APPEL = 4
+
+def _cout(lignes, corps):
+    from isel import _taille_octets
+    ou = {l.split(":")[0]: i for i, l in enumerate(lignes) if l[:1] == "L" and ":" in l}
+    prof = [0] * (len(lignes) + 1)
+    for j, l in enumerate(lignes):
+        m = re.match(r"\t(?:j|jr|jrl|jp|djnz)\t(?:[\w]+,)?(L\d+)\b", l)
+        if m and ou.get(m.group(1), j) < j:
+            prof[ou[m.group(1)]] += 1
+            prof[j + 1] -= 1
+    c, p = 0, 0
+    for l, d in zip(lignes, prof):
+        p += d
+        if l[:1] != "\t":
+            continue
+        mn = l.split("\t")[1]
+        x = _taille_octets([l]) + (2 if "(" in l or mn.startswith(("push", "pop")) else 0)
+        x += 4 if mn.startswith("mul") else 8 if mn.startswith("div") else 0
+        if mn == "cal":
+            x += corps.get(l.split("\t")[2].split(";")[0].strip().lstrip("_"), 0)
+        c += x * 8 ** min(p, 4)
+    return c
+
+_LARGEUR_REG = {**dict.fromkeys(("XWA", "XBC", "XDE", "XHL", "XIX", "XIY", "XIZ", "XSP"), 4),
+                **dict.fromkeys(("WA", "BC", "DE", "HL", "IX", "IY", "IZ"), 2),
+                **dict.fromkeys(("W", "A", "B", "C", "D", "E", "H", "L", "IXL", "IXH", "IYL", "IYH", "IZL", "IZH"), 1)}
+
+def _largeurs_melangees(lignes):
+    for l in lignes:
+        m = re.match(r"\t(?:ld|ex|add|adc|sub|sbc|and|or|xor|cp)\t(\w+),(\w+)\s*(?:;.*)?$", l)
+        if m and _LARGEUR_REG.get(m[1], 0) != _LARGEUR_REG.get(m[2], _LARGEUR_REG.get(m[1], 0)) and m[1] in _LARGEUR_REG:
+            return l
+    return None
+
+def _selectionner(fn, mod):
+    integ = getattr(mod, "_integration", None)
+    if integ is None:
+        from integration import integrer_module
+        integ = mod._integration = integrer_module(mod)
+    avant = {att: getattr(mod, att, None) for att, _b in _BASES}
+    res = select_function(fn, mod)
+    if fn.name not in integ:
+        return res
+    from isel import _taille_octets
+    apres = {att: getattr(mod, att, None) for att, _b in _BASES}
+
+    def remettre(etat):
+        for att, v in etat.items():
+            if v is None:
+                mod.__dict__.pop(att, None)
+            else:
+                setattr(mod, att, v)
+    t1 = _taille_octets(res[0])
+    connus = mod.__dict__.setdefault("_cout_appelees", {})
+    for nom in {s[0] for _f, sites, _b in integ[fn.name] for s in sites} - set(connus):
+        remettre(avant)
+        connus[nom] = _COUT_APPEL + _cout(select_function(next(g for g in mod.functions if g.name == nom), mod)[0], {})
+    c1 = _cout(res[0], connus)
+    journal = os.environ.get("V2_JOURNAL_INTEGRATION")
+    for f2, sites, budget in integ[fn.name]:
+        remettre(avant)
+        try:
+            res2 = select_function(f2, mod)
+            if (faux := _largeurs_melangees(res2[0])) is not None:
+                raise SelectError(f"version intégrée non assemblable : {faux.strip()}")
+            t2, c2 = _taille_octets(res2[0]), _cout(res2[0], connus)
+        except SelectError as e:
+            res2, t2, c2 = None, str(e), None
+        garde = res2 is not None and ((t2 <= t1 + budget and c2 < c1)
+                                      or bool(os.environ.get("V2_INTEGRATION_FORCEE")))
+        if journal:
+            with open(journal, "a", encoding="utf-8") as fh:
+                fh.write(repr((getattr(mod, "file", ""), fn.name, sites, t1, t2, garde, c1, c2)) + "\n")
+        if garde:
+            return res2
+    remettre(apres)
+    return res
+
 def _compiler_une(mod, fn):
     for att, base in _BASES:
         setattr(mod, att, base)
     try:
-        body, sel = select_function(fn, mod)
+        body, sel = _selectionner(fn, mod)
     except SelectError as e:
         raise ModuleAsmError(f"isel {fn.name}: {e}")
     conso = tuple(getattr(mod, att, base) - base for att, base in _BASES)
@@ -95,7 +174,7 @@ def _selectionner_toutes(mod, tac_text):
         res = []
         for fn in fns:
             try:
-                body, sel = select_function(fn, mod)
+                body, sel = _selectionner(fn, mod)
             except SelectError as e:
                 raise ModuleAsmError(f"isel {fn.name}: {e}")
             res.append((body, _slots_temps_seuls(sel), list(getattr(sel, "externs", []))))
@@ -285,7 +364,8 @@ def tac_to_asm(tac_text: str, module_name: str) -> str:
     if not os.environ.get("V2_NO_GLOBALES_ABS16_EXTERN"):
         _ram16 += [n for n in dict.fromkeys(_extern_ram) if n not in def_names]
     out = _globales_abs16(out, _ram16)
-    return "\n".join(out) + "\n"
+    import opt_module
+    return opt_module.appliquer("\n".join(out), tac_text) + "\n"
 
 def _type_ram_sur(mod, tid):
     t, vus = tid, set()
@@ -313,6 +393,8 @@ def _globales_abs16(out, ram):
     def sub(m):
         if m.group(1) not in ram:
             return m.group(0)
+        if m.group(2) and not os.environ.get("V2_NO_ABS16_PARENTHESE"):
+            return "((" + m.group(1) + m.group(2) + "):16)"
         return "(" + m.group(1) + (m.group(2) or "") + ":16)"
     res = []
     for l in out:
